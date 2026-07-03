@@ -199,6 +199,9 @@ func (az *Cloud) reconcileService(ctx context.Context, clusterName string, servi
 		}
 	} else {
 		az.localServiceNameToServiceInfoMap.Delete(key)
+		if az.backendPoolUpdater != nil {
+			az.backendPoolUpdater.removeOperation(key)
+		}
 	}
 
 	return lbStatus, nil

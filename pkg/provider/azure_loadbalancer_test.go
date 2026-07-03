@@ -7149,6 +7149,210 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	}
 }
 
+func TestReconcileLoadBalancerLocalToClusterMultiSLB(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		poolDeleteErr error
+	}{
+		{name: "deletes local backend pools and switches load-balancing rules to shared backend pools"},
+		{name: "stops reconciliation when local backend pool deletion fails", poolDeleteErr: errors.New("backend pool deletion failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			az := GetTestCloud(ctrl)
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			az.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{
+				{Name: "testCluster"},
+				{Name: "lb2"},
+			}
+			az.multipleStandardLoadBalancerConfigurationsSynced = true
+
+			svc := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
+			svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyCluster
+			localPoolNames := []string{"default-service1", "default-service1-IPv6"}
+			previousLocalLB := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), svc, "Standard")
+			lbAfterLocalPoolDeletion := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), svc, "Standard")
+			expectedClusterLB := getTestLoadBalancerDualStack(ptr.To("testCluster"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), svc, "Standard")
+			// Keep Local pool references in the post-deletion rules so the final LB
+			// update must switch them to shared pools.
+			for poolIndex, poolName := range localPoolNames {
+				poolID := az.getBackendPoolID("testCluster", poolName)
+				previousLocalLB.Properties.BackendAddressPools = append(previousLocalLB.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{
+					Name: ptr.To(poolName), ID: ptr.To(poolID),
+				})
+				previousLocalLB.Properties.LoadBalancingRules[poolIndex].Properties.BackendAddressPool.ID = ptr.To(poolID)
+				lbAfterLocalPoolDeletion.Properties.LoadBalancingRules[poolIndex].Properties.BackendAddressPool.ID = ptr.To(poolID)
+			}
+			// Other Services' pools must survive on both this LB and the second managed LB.
+			for _, lb := range []*armnetwork.LoadBalancer{previousLocalLB, lbAfterLocalPoolDeletion, expectedClusterLB} {
+				lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{Name: ptr.To("default-other-service")})
+			}
+
+			otherSvc := getTestService("other-service", v1.ProtocolTCP, nil, false, 80)
+			otherSvc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+			otherLB := getTestLoadBalancer(ptr.To("lb2"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aother-service"), otherSvc, "Standard")
+			expectedOtherLB := getTestLoadBalancer(ptr.To("lb2"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aother-service"), otherSvc, "Standard")
+			otherPoolID := az.getBackendPoolID("lb2", "default-other-service")
+			for _, lb := range []*armnetwork.LoadBalancer{otherLB, expectedOtherLB} {
+				frontend := lb.Properties.FrontendIPConfigurations[0]
+				frontend.Properties.PublicIPAddress.ID = ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/other-service-pip")
+				lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{
+					Name: ptr.To("default-other-service"), ID: ptr.To(otherPoolID),
+				})
+				rule := lb.Properties.LoadBalancingRules[0]
+				rule.Properties.FrontendIPConfiguration.ID = frontend.ID
+				rule.Properties.BackendAddressPool.ID = ptr.To(otherPoolID)
+				rule.Properties.Probe.ID = ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lb2/probes/aother-service-TCP-80")
+			}
+
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			poolClient := az.NetworkClientFactory.GetBackendAddressPoolClient().(*mock_backendaddresspoolclient.MockInterface)
+			lbClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.LoadBalancer{otherLB, previousLocalLB}, nil).Times(1)
+			poolClient.EXPECT().Delete(gomock.Any(), "rg", "testCluster", localPoolNames[0]).Return(tc.poolDeleteErr).Times(1)
+			if tc.poolDeleteErr == nil {
+				poolClient.EXPECT().Delete(gomock.Any(), "rg", "testCluster", localPoolNames[1]).Return(nil).Times(1)
+				lbClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.LoadBalancer{otherLB, lbAfterLocalPoolDeletion}, nil).Times(1)
+				lbClient.EXPECT().Get(gomock.Any(), "rg", "testCluster", gomock.Any()).Return(lbAfterLocalPoolDeletion, nil).AnyTimes()
+				lbClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "testCluster", *expectedClusterLB).Return(nil, nil).Times(1)
+
+				backendPool := az.LoadBalancerBackendPool.(*MockBackendPool)
+				backendPool.EXPECT().ReconcileBackendPools(gomock.Any(), "testCluster", gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ string, _ *v1.Service, lb *armnetwork.LoadBalancer) (bool, bool, *armnetwork.LoadBalancer, error) {
+						return false, false, lb, nil
+					},
+				).Times(1)
+				for _, pool := range expectedClusterLB.Properties.BackendAddressPools[:2] {
+					backendPool.EXPECT().EnsureHostsInPool(gomock.Any(), &svc, gomock.Any(), gomock.Any(), gomock.Any(), "testCluster", "testCluster", pool).Return(nil).Times(1)
+				}
+				backendPool.EXPECT().EnsureHostsInPool(gomock.Any(), &svc, gomock.Any(), gomock.Any(), gomock.Any(), "testCluster", "lb2", expectedOtherLB.Properties.BackendAddressPools[0]).Return(nil).Times(1)
+				az.plsRepo.(*privatelinkservice.MockRepository).EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					&armnetwork.PrivateLinkService{ID: ptr.To(consts.PrivateLinkServiceNotExistID)}, nil,
+				).AnyTimes()
+			}
+
+			clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 3, 3)
+			setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
+
+			lb, needRetry, err := az.reconcileLoadBalancer(context.Background(), "testCluster", &svc, clusterResources.nodes, true)
+
+			assert.ErrorIs(t, err, tc.poolDeleteErr)
+			assert.False(t, needRetry)
+			assert.Equal(t, expectedOtherLB, otherLB)
+			if tc.poolDeleteErr != nil {
+				assert.Nil(t, lb)
+			} else {
+				assert.Equal(t, expectedClusterLB, lb)
+			}
+		})
+	}
+}
+
+func TestEnsureLoadBalancerLocalToClusterCancelsBackendPoolUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		parked bool
+	}{
+		{name: "removes queued retries when switching from Local to Cluster"},
+		{name: "removes parked retries when switching from Local to Cluster", parked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			az, recorder, _, svcStore := setupRetryTest(t, 3, "service1", "service2")
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			az.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{{Name: testClusterName}}
+			az.multipleStandardLoadBalancerConfigurationsSynced = true
+			// The Service now requests Cluster policy, while the map and queue still
+			// represent the previous Local state.
+			svc := getTestService("service1", v1.ProtocolTCP, nil, false, 80)
+			svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyCluster
+			if err := svcStore.Update(&svc); err != nil {
+				t.Fatal(err)
+			}
+			svcName := getServiceName(&svc)
+			az.localServiceNameToServiceInfoMap.Store(svcName, newServiceInfo(consts.IPVersionIPv4String, testClusterName))
+
+			clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
+			setMockEnv(az, expectedInterfaces, expectedVirtualMachines, 1)
+			lb := getTestLoadBalancer(ptr.To(testClusterName), ptr.To(az.ResourceGroup), ptr.To(testClusterName), ptr.To("aservice1"), svc, consts.LoadBalancerSKUStandard)
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			lbClient.EXPECT().List(gomock.Any(), az.ResourceGroup).Return([]*armnetwork.LoadBalancer{lb}, nil).AnyTimes()
+			lbClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, testClusterName, gomock.Any()).Return(lb, nil).AnyTimes()
+			lbClient.EXPECT().CreateOrUpdate(gomock.Any(), az.ResourceGroup, testClusterName, gomock.Any()).Return(nil, nil).AnyTimes()
+			backendPool := az.LoadBalancerBackendPool.(*MockBackendPool)
+			backendPool.EXPECT().ReconcileBackendPools(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ string, _ *v1.Service, lb *armnetwork.LoadBalancer) (bool, bool, *armnetwork.LoadBalancer, error) {
+					return false, false, lb, nil
+				},
+			).AnyTimes()
+			backendPool.EXPECT().EnsureHostsInPool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			backendPool.EXPECT().GetBackendPrivateIPs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+			az.plsRepo.(*privatelinkservice.MockRepository).EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&armnetwork.PrivateLinkService{ID: ptr.To(consts.PrivateLinkServiceNotExistID)}, nil,
+			).AnyTimes()
+
+			updater := newLoadBalancerBackendPoolUpdater(az, time.Hour)
+			az.backendPoolUpdater = updater
+			operations := []*loadBalancerBackendPoolUpdateOperation{
+				getAddIPsToBackendPoolOperation(svcName, svc.UID, testClusterName, "default-service1", []string{"10.0.0.1"}),
+				getRemoveIPsFromBackendPoolOperation(svcName, svc.UID, testClusterName, "default-service1", []string{"10.0.0.2"}),
+			}
+			for _, operation := range operations {
+				operation.retryAttempts = 1
+				if tc.parked {
+					operation.nextEligibleAt = time.Now().Add(time.Hour)
+				}
+				updater.addOperation(operation)
+			}
+			otherOperation := getAddIPsToBackendPoolOperation("default/service2", "service2", testClusterName, "default-service2", []string{"10.0.0.3"})
+			otherOperation.nextEligibleAt = time.Now().Add(time.Hour)
+			az.localServiceNameToServiceInfoMap.Store("default/service2", newServiceInfo(consts.IPVersionIPv4String, testClusterName))
+			updater.addOperation(otherOperation)
+
+			status, err := az.EnsureLoadBalancer(context.Background(), testClusterName, &svc, clusterResources.nodes)
+			if !assert.NoError(t, err) || !assert.NotNil(t, status) {
+				return
+			}
+
+			_, found := az.getLocalServiceInfo(svcName)
+			assert.False(t, found)
+			remainingOperations := updater.drainOperations()
+			assert.Equal(t, []batchOperation{otherOperation}, remainingOperations)
+			updater.requeueOperations(remainingOperations)
+
+			// Reconcile the same Service as Local again before any updater tick.
+			// This checks that the Cluster reconciliation canceled its retries without
+			// relying on a tick in Cluster mode to drop them.
+			svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+			if err := svcStore.Update(&svc); err != nil {
+				t.Fatal(err)
+			}
+			az.nodePrivateIPs = map[string]*utilsets.IgnoreCaseSet{"vm-0": utilsets.NewString("10.0.0.2")}
+			az.endpointSlicesCache.Store("default/eps1", getTestEndpointSlice("eps1", svc.Namespace, svc.Name, "vm-0"))
+			// Backend-pool reconciliation is mocked, so supply the rebuilt Local pool.
+			localPool := getTestBackendAddressPoolWithIPs(testClusterName, "default-service1", []string{"10.0.0.2"})
+			lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, localPool)
+			if err := az.lbCache.Delete(testClusterName); err != nil {
+				t.Fatal(err)
+			}
+			status, err = az.EnsureLoadBalancer(context.Background(), testClusterName, &svc, clusterResources.nodes)
+			if !assert.NoError(t, err) || !assert.NotNil(t, status) {
+				return
+			}
+			_, found = az.getLocalServiceInfo(svcName)
+			assert.True(t, found)
+
+			updater.process(context.Background())
+			assert.Equal(t, 1, updater.countOperations())
+			for _, operation := range operations {
+				operation.nextEligibleAt = time.Now().Add(-time.Second)
+			}
+			updater.process(context.Background())
+
+			assert.Equal(t, []batchOperation{otherOperation}, updater.drainOperations())
+			assert.Empty(t, drainEvents(recorder))
+		})
+	}
+}
+
 func TestGetServiceLoadBalancerStatus(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
