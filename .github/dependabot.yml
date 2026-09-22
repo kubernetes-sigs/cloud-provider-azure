@@ -261,29 +261,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      time: "01:00"
-      timezone: "Asia/Shanghai"
-    labels:
-      - "area/dependency"
-      - "release-note-none"
-      - "ok-to-test"
-      - "kind/cleanup"
-      - "lgtm"
-      - "approved"
-    groups:
-      all:
-        applies-to: version-updates
-        patterns:
-        - "*"
-        update-types:
-        - "patch"
-        - "minor"
-        - "major"
-  - package-ecosystem: "docker"
-    directory: "/health-probe-proxy"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -384,7 +364,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -465,7 +447,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -546,7 +530,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -627,7 +613,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
