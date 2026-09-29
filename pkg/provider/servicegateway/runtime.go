@@ -72,6 +72,9 @@ func NewRuntime(config providerconfig.Config, networkClientFactory, computeClien
 	}
 	if runtime.enabled {
 		runtime.loadBalancer = difftracker.NewLoadBalancer(nil)
+		if config.Tags != "" || len(config.TagsMap) > 0 {
+			log.Background().WithName("NewRuntime").V(2).Info("Cloud-config tags are not applied to ServiceGateway resources")
+		}
 	}
 	return runtime
 }
@@ -96,22 +99,30 @@ func diffTrackerConfig(config providerconfig.Config) difftracker.Config {
 		locationsUpdateInterval *= time.Millisecond
 	}
 	return difftracker.Config{
-		SubscriptionID:                config.SubscriptionID,
-		NetworkResourceSubscriptionID: networkSubscriptionID,
-		ResourceGroup:                 config.ResourceGroup,
-		Location:                      config.Location,
-		VNetName:                      config.VnetName,
-		VNetResourceGroup:             config.VnetResourceGroup,
-		ServiceGatewayResourceName:    serviceGatewayName,
-		LocationsUpdateInterval:       locationsUpdateInterval,
-		SecurityGroupName:             config.SecurityGroupName,
-		SecurityGroupResourceGroup:    config.SecurityGroupResourceGroup,
+		SubscriptionID:                         config.SubscriptionID,
+		NetworkResourceSubscriptionID:          networkSubscriptionID,
+		ResourceGroup:                          config.ResourceGroup,
+		Location:                               config.Location,
+		VNetName:                               config.VnetName,
+		VNetResourceGroup:                      config.VnetResourceGroup,
+		ServiceGatewayResourceName:             serviceGatewayName,
+		LocationsUpdateInterval:                locationsUpdateInterval,
+		SecurityGroupName:                      config.SecurityGroupName,
+		SecurityGroupResourceGroup:             config.SecurityGroupResourceGroup,
+		EnableIPTagMutationForExistingPublicIP: config.EnableIPTagMutationForExistingPublicIP,
 	}
 }
 
 // Enabled reports whether ServiceGateway is enabled.
 func (r *Runtime) Enabled() bool {
 	return r != nil && r.enabled
+}
+
+// SetClusterName supplies the same identity as the Service controller before startup reconciliation.
+func (r *Runtime) SetClusterName(clusterName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.config.ClusterName = clusterName
 }
 
 // SetEventRecorder publishes the event recorder created during cloud initialization.

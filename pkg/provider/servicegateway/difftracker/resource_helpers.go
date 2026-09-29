@@ -19,8 +19,10 @@ package difftracker
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 	v1 "k8s.io/api/core/v1"
@@ -28,6 +30,7 @@ import (
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	"sigs.k8s.io/cloud-provider-azure/pkg/log"
+	"sigs.k8s.io/cloud-provider-azure/pkg/util/iputil"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
 )
 
@@ -162,6 +165,33 @@ func IsValidEgressIdentity(name string) bool {
 	return egressIdentityRegex.MatchString(name)
 }
 
+func inboundFrontendID(serviceName string, config Config) string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/loadBalancers/%s/frontendIPConfigurations/frontend",
+		config.networkResourceSubscriptionID(), config.ResourceGroup, serviceName)
+}
+
+func managedPublicIPID(name string, config Config) string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
+		config.networkResourceSubscriptionID(), config.ResourceGroup, name)
+}
+
+// The managed marker is required independently. Tags must not contradict a known owner.
+func matchesInboundOwner(tags map[string]*string, service, cluster string) bool {
+	for key, value := range tags {
+		switch strings.ToLower(key) {
+		case consts.ClusterNameKey, consts.LegacyClusterNameKey:
+			if cluster == "" || !strings.EqualFold(derefString(value), cluster) {
+				return false
+			}
+		case consts.ServiceTagKey, consts.LegacyServiceTagKey:
+			if service != "" && !strings.EqualFold(derefString(value), service) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // buildInboundServiceResources constructs the PIP, LoadBalancer, and ServicesDTO for an inbound service
 func buildInboundServiceResources(serviceName string, config *InboundConfig, dtConfig Config) (
 	pip armnetwork.PublicIPAddress,
@@ -198,8 +228,7 @@ func buildInboundServiceResources(serviceName string, config *InboundConfig, dtC
 	// Build Public IP
 	pip = armnetwork.PublicIPAddress{
 		Name: to.Ptr(pipName),
-		ID: to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
-			dtConfig.networkResourceSubscriptionID(), dtConfig.ResourceGroup, pipName)),
+		ID:   to.Ptr(managedPublicIPID(pipName, dtConfig)),
 		SKU: &armnetwork.PublicIPAddressSKU{
 			Name: to.Ptr(armnetwork.PublicIPAddressSKUNameStandardV2),
 		},
@@ -210,11 +239,25 @@ func buildInboundServiceResources(serviceName string, config *InboundConfig, dtC
 			PublicIPAddressVersion:   to.Ptr(pipVersion),
 		},
 	}
+	if config != nil {
+		for key, value := range config.PIPTags {
+			if slices.Contains(reservedPIPTagKeys, strings.ToLower(key)) {
+				return pip, lb, servicesDTO, fmt.Errorf("cannot set controller-owned Public IP tag %q", key)
+			}
+			pip.Tags[key] = to.Ptr(value)
+		}
+		if config.PIPPrefixID != "" {
+			pip.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: to.Ptr(config.PIPPrefixID)}
+		}
+		pip.Properties.IPTags = ipTagsFromMap(config.IPTags)
+		if config.DNSLabel != nil && *config.DNSLabel != "" {
+			pip.Properties.DNSSettings = &armnetwork.PublicIPAddressDNSSettings{DomainNameLabel: config.DNSLabel}
+		}
+	}
 
 	// Build LoadBalancer with backend pool and rules
 	backendPoolName := serviceName
-	frontendIPConfigID := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/loadBalancers/%s/frontendIPConfigurations/frontend",
-		dtConfig.networkResourceSubscriptionID(), dtConfig.ResourceGroup, serviceName)
+	frontendIPConfigID := inboundFrontendID(serviceName, dtConfig)
 	backendPoolID := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/loadBalancers/%s/backendAddressPools/%s",
 		dtConfig.networkResourceSubscriptionID(), dtConfig.ResourceGroup, serviceName, backendPoolName)
 
@@ -553,6 +596,10 @@ func ExtractInboundConfigFromService(service *v1.Service) *InboundConfig {
 		}
 	}
 
+	if label, found := service.Annotations[consts.ServiceAnnotationDNSLabelName]; found {
+		config.DNSLabel = to.Ptr(strings.TrimSpace(label))
+	}
+	config.PIPPrefixID = publicIPPrefixID(service)
 	return config
 }
 
@@ -574,6 +621,121 @@ type WarningEventError interface {
 // WarningEvent returns the Kubernetes Event metadata for this validation error.
 func (e *InboundConfigValidationError) WarningEvent() (reason, message string) {
 	return e.Reason, e.Message
+}
+
+var reservedPIPTagKeys = []string{
+	consts.ServiceGatewayManagedTagKey,
+	consts.ClusterNameKey, consts.LegacyClusterNameKey,
+	consts.ServiceTagKey, consts.LegacyServiceTagKey,
+	consts.ServiceUsingDNSKey, consts.LegacyServiceUsingDNSKey,
+}
+
+func parsePublicIPTags(annotations map[string]string, annotation string) (map[string]string, error) {
+	value, found := annotations[annotation]
+	if !found {
+		return nil, nil
+	}
+	tags := make(map[string]string)
+	if strings.TrimSpace(value) == "" {
+		return tags, nil
+	}
+	seen := make(map[string]bool)
+	for pair := range strings.SplitSeq(value, ",") {
+		key, val, ok := strings.Cut(pair, "=")
+		key = strings.TrimSpace(key)
+		if !ok || key == "" || strings.Contains(val, "=") {
+			return nil, fmt.Errorf("%s requires comma-separated key=value pairs", annotation)
+		}
+		lower := strings.ToLower(key)
+		if seen[lower] {
+			return nil, fmt.Errorf("%s repeats key %q", annotation, key)
+		}
+		if annotation == consts.ServiceAnnotationAzurePIPTags && slices.Contains(reservedPIPTagKeys, lower) {
+			return nil, fmt.Errorf("%s cannot set controller-owned key %q", annotation, key)
+		}
+		seen[lower] = true
+		tags[key] = strings.TrimSpace(val)
+	}
+	return tags, nil
+}
+
+// publicIPPrefixID returns the prefix annotation for the Service's family, the way the Azure provider
+// picks it: an IPv6 Service prefers the -ipv6 annotation and falls back to the plain one.
+func publicIPPrefixID(service *v1.Service) string {
+	if len(service.Spec.IPFamilies) > 0 && service.Spec.IPFamilies[0] == v1.IPv6Protocol {
+		if id := strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[true]]); id != "" {
+			return id
+		}
+	}
+	return strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]])
+}
+
+func ipTagsFromMap(tags map[string]string) []*armnetwork.IPTag {
+	if tags == nil {
+		return nil
+	}
+	ipTags := make([]*armnetwork.IPTag, 0, len(tags))
+	for tagType, tag := range tags {
+		ipTags = append(ipTags, &armnetwork.IPTag{IPTagType: to.Ptr(tagType), Tag: to.Ptr(tag)})
+	}
+	slices.SortFunc(ipTags, func(a, b *armnetwork.IPTag) int { return strings.Compare(*a.IPTagType, *b.IPTagType) })
+	return ipTags
+}
+
+var publicIPSelectionAnnotations = []string{
+	consts.ServiceAnnotationLoadBalancerIPDualStack[false],
+	consts.ServiceAnnotationLoadBalancerIPDualStack[true],
+	consts.ServiceAnnotationPIPNameDualStack[false],
+	consts.ServiceAnnotationPIPNameDualStack[true],
+}
+
+// sourceRestriction returns the setting that stops some sources from reaching the Service, judged the
+// way the Azure provider applies it: ranges are parsed strictly, a present but empty annotation is an
+// invalid range, and only a /0 of the Service's own family allows every source.
+func sourceRestriction(service *v1.Service) (string, bool) {
+	if strings.TrimSpace(service.Annotations[consts.ServiceAnnotationAllowedServiceTags]) != "" {
+		return consts.ServiceAnnotationAllowedServiceTags, true
+	}
+	if strings.EqualFold(service.Annotations[consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges], "true") {
+		return consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges, true
+	}
+	ipv6 := len(service.Spec.IPFamilies) > 0 && service.Spec.IPFamilies[0] == v1.IPv6Protocol
+	if len(service.Spec.LoadBalancerSourceRanges) > 0 && !allowsAllSources(service.Spec.LoadBalancerSourceRanges, ipv6) {
+		return "spec.loadBalancerSourceRanges", true
+	}
+	if value, ok := service.Annotations[v1.AnnotationLoadBalancerSourceRangesKey]; ok && !allowsAllSources(strings.Split(value, ","), ipv6) {
+		return v1.AnnotationLoadBalancerSourceRangesKey, true
+	}
+	for _, port := range service.Spec.Ports {
+		if disabled, _ := consts.IsLBRuleOnK8sServicePortDisabled(service.Annotations, port.Port); disabled {
+			return consts.BuildAnnotationKeyForPort(port.Port, consts.PortAnnotationNoLBRule), true
+		}
+	}
+	return "", false
+}
+
+// allowsAllSources reports whether every range is valid and one of them is the /0 of the family.
+func allowsAllSources(ranges []string, ipv6 bool) bool {
+	allowsAll := false
+	for _, r := range ranges {
+		prefix, err := iputil.ParsePrefix(strings.TrimSpace(r))
+		if err != nil {
+			return false
+		}
+		if prefix.Bits() == 0 && prefix.Addr().Is6() == ipv6 {
+			allowsAll = true
+		}
+	}
+	return allowsAll
+}
+
+func publicIPSelection(service *v1.Service) (string, bool) {
+	for _, annotation := range publicIPSelectionAnnotations {
+		if strings.TrimSpace(service.Annotations[annotation]) != "" {
+			return annotation, true
+		}
+	}
+	return "", false
 }
 
 // Supported bounds for the idle-timeout annotation. Azure Load Balancer accepts 4-30 minutes, and
@@ -608,6 +770,19 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 		}
 	}
 
+	if setting, ok := sourceRestriction(service); ok {
+		return nil, &InboundConfigValidationError{
+			Reason:  "UnsupportedAccessRestriction",
+			Message: fmt.Sprintf("%s is not supported when ServiceGateway is enabled; use %q for source filtering and expose only the required Service ports", setting, consts.ServiceAnnotationAllowedIPRanges),
+		}
+	}
+	if annotation, ok := publicIPSelection(service); ok {
+		return nil, &InboundConfigValidationError{
+			Reason:  "UnsupportedPublicIPSelection",
+			Message: fmt.Sprintf("the %q annotation is not supported when ServiceGateway is enabled; a new Public IP is always allocated", annotation),
+		}
+	}
+
 	// Reject spec fields the PodIP data path does not implement. Accepting them silently is the
 	// dangerous option: sessionAffinity would report ClientIP while traffic is balanced per
 	// connection, so the Service looks configured in a way it is not.
@@ -634,6 +809,15 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 	if inboundConfig == nil {
 		return nil, nil
 	}
+	var err error
+	inboundConfig.PIPTags, err = parsePublicIPTags(service.Annotations, consts.ServiceAnnotationAzurePIPTags)
+	if err != nil {
+		return nil, &InboundConfigValidationError{Reason: "InvalidPIPTags", Message: err.Error()}
+	}
+	inboundConfig.IPTags, err = parsePublicIPTags(service.Annotations, consts.ServiceAnnotationIPTagsForPublicIP)
+	if err != nil {
+		return nil, &InboundConfigValidationError{Reason: "InvalidIPTags", Message: err.Error()}
+	}
 	if err := ValidateInboundConfig(inboundConfig); err != nil {
 		return nil, err
 	}
@@ -653,6 +837,24 @@ func ValidateInboundConfig(config *InboundConfig) error {
 		return &InboundConfigValidationError{
 			Reason:  consts.ServiceGatewayInvalidSourceRangesReason,
 			Message: fmt.Sprintf("annotation %q: %s", consts.ServiceAnnotationAllowedIPRanges, config.InvalidAllowedRanges),
+		}
+	}
+
+	if config.PIPPrefixID != "" {
+		id, err := arm.ParseResourceID(config.PIPPrefixID)
+		if err != nil || !strings.EqualFold(id.ResourceType.String(), "Microsoft.Network/publicIPPrefixes") ||
+			id.Parent == nil || !strings.EqualFold(id.Parent.ResourceType.String(), arm.ResourceGroupResourceType.String()) ||
+			id.SubscriptionID == "" || !byoResourceGroupNameRE.MatchString(id.ResourceGroupName) {
+			return &InboundConfigValidationError{
+				Reason:  "InvalidPublicIPPrefix",
+				Message: fmt.Sprintf("%q is not a Public IP prefix resource ID", config.PIPPrefixID),
+			}
+		}
+		if config.IPTags != nil {
+			return &InboundConfigValidationError{
+				Reason:  "ConflictingPublicIPSettings",
+				Message: fmt.Sprintf("the %q annotation cannot be combined with a Public IP prefix; a Public IP allocated from a prefix takes the prefix's IP tags", consts.ServiceAnnotationIPTagsForPublicIP),
+			}
 		}
 	}
 

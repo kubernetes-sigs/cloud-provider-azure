@@ -181,6 +181,7 @@ func InitializeFromCluster(
 	diffTracker.initializeEndpointSlicesCache(endpointSliceList)
 	diffTracker.startupNodeIPs = nodeNameToIPs
 	diffTracker.seedClusterAddressFamilies(nodeNameToIPs)
+	diffTracker.startupPIPPrefixes = inboundPIPPrefixes(azurePIPs)
 	nicPolicies, err := diffTracker.discoverNICPolicies(ctx, nodes, serviceNameToService)
 	if err != nil {
 		return nil, err
@@ -228,6 +229,7 @@ func InitializeFromCluster(
 	// Reconcile services (create/delete LBs and NAT Gateways in Azure)
 	diffTracker.reconcileServices(syncOperations, serviceNameToService)
 	diffTracker.prepareNICPolicyInitialization(serviceNameToService, azureLoadBalancers, pipNameToIP, nicPolicies)
+	diffTracker.startupPIPPrefixes = nil
 	if deferredServiceTrigger {
 		diffTracker.triggerServiceUpdater()
 	}
@@ -1264,6 +1266,24 @@ func fetchAzurePublicIPs(
 	return pips, pipNameToIP, nil
 }
 
+func inboundPIPPrefixes(pips []*armnetwork.PublicIPAddress) map[string]string {
+	var prefixes map[string]string
+	for _, pip := range pips {
+		if !ownsPublicIP(pip) || pip.Properties == nil || pip.Properties.PublicIPPrefix == nil {
+			continue
+		}
+		name, valid := identityFromPublicIPName(derefString(pip.Name))
+		if !valid || !strings.HasSuffix(name, consts.ServiceGatewayInboundNameSuffix) {
+			continue
+		}
+		if prefixes == nil {
+			prefixes = make(map[string]string)
+		}
+		prefixes[name] = derefString(pip.Properties.PublicIPPrefix.ID)
+	}
+	return prefixes
+}
+
 // pipNamesInAzureFromList collects every Public IP name from an Azure PIP enumeration, independent of
 // whether its address has been allocated. It is the resource-existence oracle for finalizer/orphan
 // recovery: unlike pipNameToIP (built only from PIPs with a non-nil IPAddress), it also counts a PIP
@@ -1902,6 +1922,9 @@ func (dt *DiffTracker) reconcileServices(syncOps *SyncDiffTrackerReturnType, ser
 				}
 			}
 			config := NewInboundServiceConfig(serviceName, inboundConfig)
+			if svc != nil {
+				config.Namespace, config.Name = svc.Namespace, svc.Name
+			}
 			logger.V(5).Info("Called AddService for load balancer", "serviceUID", serviceName)
 			if err := dt.AddService(config); err != nil {
 				logger.Error(err, "Could not admit inbound service", "serviceUID", serviceName)

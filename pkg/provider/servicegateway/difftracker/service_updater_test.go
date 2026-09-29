@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/natgatewayclient/mock_natgatewayclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipprefixclient/mock_publicipprefixclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient/mock_servicegatewayclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -700,6 +701,314 @@ func (m *outboundMocks) expectNoManagedOutboundResources(identity string, calls 
 	m.nat.EXPECT().Get(gomock.Any(), "rg", identity, nil).Return(nil, notFoundError()).Times(calls)
 	for _, name := range OutboundPublicIPNames(identity) {
 		m.pip.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError()).Times(calls)
+	}
+}
+
+func TestServiceUpdaterCreateInboundService_ChecksPublicIPPrefix(t *testing.T) {
+	const uid = "44444444-4444-4444-4444-444444444444"
+	serviceName := inboundServiceName(uid)
+	var pipReadErr error
+	prefix := func(sku armnetwork.PublicIPPrefixSKUName, version armnetwork.IPVersion, location string) *armnetwork.PublicIPPrefix {
+		return &armnetwork.PublicIPPrefix{
+			ID:         ptr.To(testPrefixID),
+			Location:   ptr.To(location),
+			SKU:        &armnetwork.PublicIPPrefixSKU{Name: ptr.To(sku)},
+			Properties: &armnetwork.PublicIPPrefixPropertiesFormat{PublicIPAddressVersion: ptr.To(version), ProvisioningState: ptr.To(armnetwork.ProvisioningStateSucceeded)},
+		}
+	}
+	run := func(t *testing.T, prefixID string, got *armnetwork.PublicIPPrefix, getErr error, expectRead bool, existing ...*armnetwork.PublicIPAddress) (created *armnetwork.PublicIPAddress, success bool, err error) {
+		ctrl := gomock.NewController(t)
+		svc := &v1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default", UID: types.UID(uid)},
+			Spec:       v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+		}
+		f := mock_azclient.NewMockClientFactory(ctrl)
+		mockPrefix := mock_publicipprefixclient.NewMockInterface(ctrl)
+		mockPIP := mock_publicipaddressclient.NewMockInterface(ctrl)
+		mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
+		mockSGW := mock_servicegatewayclient.NewMockInterface(ctrl)
+		f.EXPECT().GetPublicIPPrefixClient().Return(mockPrefix).AnyTimes()
+		f.EXPECT().GetPublicIPAddressClient().Return(mockPIP).AnyTimes()
+		f.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
+		f.EXPECT().GetServiceGatewayClient().Return(mockSGW).AnyTimes()
+		if expectRead {
+			mockPrefix.EXPECT().Get(gomock.Any(), "rg", "prefix", gomock.Any()).Return(got, getErr)
+		}
+		if len(existing) > 0 {
+			mockPIP.EXPECT().Get(gomock.Any(), "rg", PublicIPName(serviceName), nil).Return(existing[0], nil)
+		} else {
+			readErr := notFoundError()
+			if pipReadErr != nil {
+				readErr = pipReadErr
+			}
+			mockPIP.EXPECT().Get(gomock.Any(), "rg", PublicIPName(serviceName), nil).Return(nil, readErr)
+		}
+		mockPIP.EXPECT().CreateOrUpdate(gomock.Any(), "rg", PublicIPName(serviceName), gomock.Any()).
+			DoAndReturn(func(_ context.Context, _, _ string, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+				created = &pip
+				pip.Properties.IPAddress = ptr.To("20.0.0.1")
+				return &pip, nil
+			}).MaxTimes(1)
+		mockLB.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+		mockSGW.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+		dt := newTestDiffTracker()
+		dt.config = testConfig()
+		dt.kubeClient = fake.NewSimpleClientset(svc)
+		dt.networkClientFactory = f
+		dt.config.ClusterName = "cluster"
+		config := makeInboundConfig(80)
+		config.PIPPrefixID = prefixID
+		su := newTestServiceUpdater(dt)
+		su.onComplete = func(_ string, ok bool, e error) { success, err = ok, e }
+		su.createInboundService(serviceName, config, "corr")
+		return created, success, err
+	}
+
+	t.Run("a matching StandardV2 prefix is used", func(t *testing.T) {
+		created, success, err := run(t, testPrefixID, prefix(armnetwork.PublicIPPrefixSKUNameStandardV2, armnetwork.IPVersionIPv4, "East US"), nil, true)
+		assert.True(t, success, "%v", err)
+		if assert.NotNil(t, created) {
+			assert.Equal(t, testPrefixID, *created.Properties.PublicIPPrefix.ID)
+			assert.True(t, ownsPublicIP(created))
+			assert.Equal(t, "default/svc", derefString(created.Tags[consts.ServiceTagKey]))
+			assert.Equal(t, "cluster", derefString(created.Tags[consts.ClusterNameKey]))
+		}
+	})
+
+	for name, tc := range map[string]*armnetwork.PublicIPPrefix{
+		"a Standard prefix":        prefix(armnetwork.PublicIPPrefixSKUNameStandard, armnetwork.IPVersionIPv4, "eastus"),
+		"an IPv6 prefix":           prefix(armnetwork.PublicIPPrefixSKUNameStandardV2, armnetwork.IPVersionIPv6, "eastus"),
+		"a prefix in other region": prefix(armnetwork.PublicIPPrefixSKUNameStandardV2, armnetwork.IPVersionIPv4, "westus"),
+	} {
+		t.Run(name+" is rejected terminally before creating the Public IP", func(t *testing.T) {
+			created, success, err := run(t, testPrefixID, tc, nil, true)
+			assert.False(t, success)
+			assert.True(t, isTerminalError(err), "%v", err)
+			assert.Nil(t, created)
+		})
+	}
+
+	t.Run("a failed Public IP read is retried without creating one", func(t *testing.T) {
+		pipReadErr = errors.New("throttled")
+		defer func() { pipReadErr = nil }()
+		created, success, err := run(t, testPrefixID, nil, nil, false)
+		assert.False(t, success)
+		assert.False(t, isTerminalError(err))
+		assert.Nil(t, created)
+	})
+
+	t.Run("a failed prefix read is retried", func(t *testing.T) {
+		created, success, err := run(t, testPrefixID, nil, notFoundError(), true)
+		assert.False(t, success)
+		assert.False(t, isTerminalError(err))
+		assert.Nil(t, created)
+	})
+
+	t.Run("a retry cannot replace an allocated prefix", func(t *testing.T) {
+		existing := &armnetwork.PublicIPAddress{
+			Name: ptr.To(PublicIPName(serviceName)), Tags: managedResourceTags(),
+			ID: ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/" + PublicIPName(serviceName)),
+			Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+				ProvisioningState: ptr.To(armnetwork.ProvisioningStateSucceeded),
+				IPAddress:         ptr.To("20.0.0.9"),
+				PublicIPPrefix:    &armnetwork.SubResource{ID: ptr.To(testPrefixID + "-other")},
+			},
+		}
+		created, success, err := run(t, testPrefixID, nil, nil, false, existing)
+		assert.False(t, success)
+		assert.True(t, isTerminalError(err), "%v", err)
+		assert.Nil(t, created)
+	})
+
+	t.Run("a retry rewrites a Public IP an earlier attempt left failed", func(t *testing.T) {
+		failed := &armnetwork.PublicIPAddress{
+			Name: ptr.To(PublicIPName(serviceName)), Tags: managedResourceTags(), Etag: ptr.To("failed-version"),
+			ID: ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/" + PublicIPName(serviceName)),
+			Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+				ProvisioningState: ptr.To(armnetwork.ProvisioningStateFailed),
+				PublicIPPrefix:    &armnetwork.SubResource{ID: ptr.To(testPrefixID)},
+			},
+		}
+		created, success, err := run(t, testPrefixID, nil, nil, false, failed)
+		assert.True(t, success, "%v", err)
+		if assert.NotNil(t, created, "a failed Public IP must be written again") {
+			assert.Equal(t, testPrefixID, *created.Properties.PublicIPPrefix.ID)
+		}
+	})
+
+	t.Run("a prefix outside the network subscription is rejected", func(t *testing.T) {
+		otherSub := "/subscriptions/other/resourceGroups/rg/providers/Microsoft.Network/publicIPPrefixes/prefix"
+		created, success, err := run(t, otherSub, nil, nil, false)
+		assert.False(t, success)
+		assert.True(t, isTerminalError(err))
+		assert.Nil(t, created)
+	})
+
+	t.Run("an unsettled prefix is retried before allocating an IP", func(t *testing.T) {
+		p := prefix(armnetwork.PublicIPPrefixSKUNameStandardV2, armnetwork.IPVersionIPv4, "eastus")
+		p.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+		created, success, err := run(t, testPrefixID, p, nil, true)
+		assert.False(t, success)
+		assert.Error(t, err)
+		assert.False(t, isTerminalError(err))
+		assert.Nil(t, created)
+	})
+}
+
+func TestServiceUpdaterUpdateInboundService_ReconcilesPublicIP(t *testing.T) {
+	const serviceName = "svc-lb"
+	for _, tc := range []struct {
+		name     string
+		edit     func(*InboundConfig, *armnetwork.PublicIPAddress)
+		enabled  bool
+		wantPut  bool
+		wantLB   bool
+		retained bool
+		readErr  error
+		writeErr error
+		terminal bool
+		retry    bool
+	}{
+		{name: "updates metadata", wantPut: true},
+		{name: "updates metadata and ports", wantPut: true, wantLB: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) {
+			c.FrontendPorts[0].Port = 443
+		}},
+		{name: "reconciles an uncertain previous LB write", retained: true, wantPut: true, wantLB: true},
+		{name: "already reconciled", edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Tags["Team"] = ptr.To("new")
+			p.Properties.DNSSettings.DomainNameLabel = ptr.To("app")
+		}},
+		{name: "absent DNS preserves it", wantPut: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) { c.DNSLabel = nil }},
+		{name: "empty DNS clears it", wantPut: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) { c.DNSLabel = ptr.To("") }},
+		{name: "tag mutation disabled", terminal: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) {
+			c.IPTags = map[string]string{"FirstPartyUsage": "/NonProd"}
+		}},
+		{name: "FirstPartyUsage update", enabled: true, wantPut: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) {
+			c.IPTags = map[string]string{"FirstPartyUsage": "/NonProd"}
+		}},
+		{name: "FirstPartyUsage removal", enabled: true, wantPut: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) { c.IPTags = map[string]string{} }},
+		{name: "other tag type added", enabled: true, terminal: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) {
+			c.IPTags = map[string]string{"RoutingPreference": "Internet"}
+		}},
+		{name: "other tag type removed", enabled: true, terminal: true, edit: func(c *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.IPTags = ipTagsFromMap(map[string]string{"RoutingPreference": "Internet"})
+			c.IPTags = map[string]string{}
+		}},
+		{name: "prefix change", terminal: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) { c.PIPPrefixID = testPrefixID }},
+		{name: "prefix omission keeps allocation", wantPut: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID)}
+		}},
+		{name: "no managed marker", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			delete(p.Tags, consts.ServiceGatewayManagedTagKey)
+		}},
+		{name: "conflicting cluster", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Tags[consts.ClusterNameKey] = ptr.To("another")
+		}},
+		{name: "conflicting service", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Tags[consts.LegacyServiceTagKey] = ptr.To("ns/different")
+		}},
+		{name: "another frontend", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.IPConfiguration.ID = ptr.To(inboundFrontendID("other-lb", testConfig()))
+		}},
+		{name: "unconfirmed attachment", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.IPConfiguration.ID = nil
+		}},
+		{name: "wrong resource", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.ID = ptr.To(*p.ID + "-other")
+		}},
+		{name: "incomplete identity", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.ID = nil
+		}},
+		{name: "unsettled resource", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+		}},
+		{name: "missing ETag", retry: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) { p.Etag = nil }},
+		{name: "read failed", retry: true, readErr: errors.New("temporary read failure")},
+		{name: "write failed", retry: true, wantPut: true, writeErr: &azcore.ResponseError{StatusCode: http.StatusPreconditionFailed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := makeInboundConfig(80)
+			c.PIPTags = map[string]string{"team": "new"}
+			c.DNSLabel = ptr.To("app")
+			p := &armnetwork.PublicIPAddress{
+				Name: ptr.To(PublicIPName(serviceName)),
+				ID:   ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/svc-lb-pip"),
+				Etag: ptr.To("version-1"),
+				Tags: managedResourceTags(),
+				Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+					ProvisioningState: ptr.To(armnetwork.ProvisioningStateSucceeded),
+					IPConfiguration:   &armnetwork.IPConfiguration{ID: ptr.To(inboundFrontendID(serviceName, testConfig()))},
+					IPAddress:         ptr.To("20.0.0.1"),
+					DNSSettings:       &armnetwork.PublicIPAddressDNSSettings{DomainNameLabel: ptr.To("old")},
+					IPTags:            ipTagsFromMap(map[string]string{"FirstPartyUsage": "/Prod"}),
+				},
+			}
+			p.Tags["Team"], p.Tags["foreign"] = ptr.To("old"), ptr.To("keep")
+			p.Tags[consts.ServiceTagKey], p.Tags[consts.ClusterNameKey] = ptr.To("ns/svc"), ptr.To("cluster")
+			if tc.edit != nil {
+				tc.edit(c, p)
+			}
+			before := nsgCopy(p)
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			m.pip.EXPECT().Get(gomock.Any(), "rg", PublicIPName(serviceName), nil).Return(p, tc.readErr)
+			if tc.wantPut {
+				m.pip.EXPECT().CreateOrUpdate(gomock.Any(), "rg", PublicIPName(serviceName), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _, _ string, sent armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+						assert.Equal(t, p.Etag, sent.Etag)
+						assert.True(t, ownsPublicIP(&sent))
+						assert.Equal(t, "new", derefString(sent.Tags["Team"]))
+						assert.NotContains(t, sent.Tags, "team")
+						assert.Equal(t, "keep", derefString(sent.Tags["foreign"]))
+						assert.Equal(t, p.Properties.IPAddress, sent.Properties.IPAddress)
+						assert.Equal(t, p.Properties.PublicIPPrefix, sent.Properties.PublicIPPrefix)
+						if c.IPTags == nil {
+							assert.Equal(t, p.Properties.IPTags, sent.Properties.IPTags)
+						} else {
+							assert.NotNil(t, sent.Properties.IPTags)
+							assert.Equal(t, c.IPTags, ipTagMap(sent.Properties.IPTags))
+						}
+						switch {
+						case c.DNSLabel == nil:
+							assert.Equal(t, p.Properties.DNSSettings, sent.Properties.DNSSettings)
+						case *c.DNSLabel == "":
+							assert.Nil(t, sent.Properties.DNSSettings)
+						default:
+							if assert.NotNil(t, sent.Properties.DNSSettings) {
+								assert.Equal(t, c.DNSLabel, sent.Properties.DNSSettings.DomainNameLabel)
+							}
+						}
+						return &sent, tc.writeErr
+					})
+			}
+			wantSuccess := !tc.terminal && !tc.retry
+			if tc.wantLB {
+				lb := mock_loadbalancerclient.NewMockInterface(ctrl)
+				m.factory.EXPECT().GetLoadBalancerClient().Return(lb)
+				lb.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).Return(nil, nil)
+			}
+			dt := newTestDiffTracker()
+			dt.config = testConfig()
+			dt.config.ClusterName = "cluster"
+			dt.config.EnableIPTagMutationForExistingPublicIP = tc.enabled
+			dt.networkClientFactory = m.factory
+			last := NewInboundServiceConfig(serviceName, makeInboundConfig(80))
+			last.Namespace, last.Name = "ns", "svc"
+			op := &ServiceOperationState{Config: last, LastAppliedConfig: &last}
+			if tc.retained {
+				op.RetainedBackendPorts = []PortMapping{{Port: 9090, Protocol: "TCP"}}
+			}
+			dt.pendingServiceOps[serviceName] = op
+			got := &outboundCompletion{}
+			outboundUpdater(dt, got).updateInboundService(serviceName, c, "corr")
+			called, success, err := got.result()
+			assert.True(t, called)
+			assert.Equal(t, wantSuccess, success, "%v", err)
+			assert.Equal(t, tc.terminal, isTerminalError(err), "%v", err)
+			assert.Equal(t, wantSuccess, err == nil)
+			assert.Equal(t, before, p, "a failed or successful request must not mutate the observed IP")
+		})
 	}
 }
 

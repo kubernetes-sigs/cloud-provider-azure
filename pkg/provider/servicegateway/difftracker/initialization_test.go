@@ -2260,6 +2260,8 @@ func TestCleanupOrphanedPublicIPs_SweepsEveryUnusedManagedAddress(t *testing.T) 
 	const managedOrphan = "22222222-2222-2222-2222-222222222222-lb-pip"
 	inbound := detached(managedOrphan)
 	inbound.Tags = map[string]*string{consts.ServiceGatewayManagedTagKey: ptr.To(consts.ServiceGatewayManagedTagValue)}
+	foreignCluster := detached("33333333-3333-3333-3333-333333333333-lb-pip")
+	foreignCluster.Tags[consts.ClusterNameKey] = ptr.To("other")
 	attached := detached("attached-natgw-pip")
 	attached.Properties.IPConfiguration = &armnetwork.IPConfiguration{ID: ptr.To("/ipConfigurations/attached")}
 
@@ -2267,6 +2269,7 @@ func TestCleanupOrphanedPublicIPs_SweepsEveryUnusedManagedAddress(t *testing.T) 
 		detached("team-egress-natgw-pip"),
 		detached("team-egress-natgw-pip-v6"),
 		inbound,
+		foreignCluster,
 		detached(PublicIPName(DefaultOutboundNATGatewayName)),
 		detached(PublicIPNameV6(DefaultOutboundNATGatewayName)),
 		detached("not-one-of-ours"),
@@ -3321,6 +3324,7 @@ func TestInitializeFromClusterRecoversServingNICPolicyAfterRejectedUpdate(t *tes
 		orphan      bool
 	}{
 		{"rejected replacement", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, false, false},
+		{"rejected prefix change", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, false, false},
 		{"rejected removal", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, true, false, false},
 		{"deny-only policy", "2001:db8::/32", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, true, false},
 		{"IPv6 policy", "2001:db8:20::/64", "fd00::1", "fd01::1", "fd01::2", "2001:db8:ffff::1", "2001:db8:20::1", "2001:db8:40::1", v1.IPv6Protocol, discoveryv1.AddressTypeIPv6, false, false, false},
@@ -3353,7 +3357,14 @@ func TestInitializeFromClusterRecoversServingNICPolicyAfterRejectedUpdate(t *tes
 			lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
 			pip.Properties.IPAddress = ptr.To(scenario.publicIP)
 			service = service.DeepCopy()
-			service.Spec.SessionAffinity = v1.ServiceAffinityClientIP
+			if scenario.name == "rejected prefix change" {
+				const prefix = "/subscriptions/network-sub/resourceGroups/network-rg/providers/Microsoft.Network/publicIPPrefixes/original"
+				pip.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+				pip.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(prefix)}
+				service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]] = prefix + "-other"
+			} else {
+				service.Spec.SessionAffinity = v1.ServiceAffinityClientIP
+			}
 			service.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
 			if scenario.remove {
 				delete(service.Annotations, consts.ServiceAnnotationAllowedIPRanges)
@@ -3483,6 +3494,7 @@ func TestInitializeFromClusterRecoversServingNICPolicyAfterRejectedUpdate(t *tes
 			assert.True(t, tracker.NRPResources.Locations[scenario.location].Addresses[scenario.podB].Services.Has("svc-lb"))
 			assert.Zero(t, lbWrites.Load(), "recovering existing policy must not apply the rejected LB configuration")
 			service.Spec.SessionAffinity = v1.ServiceAffinityNone
+			delete(service.Annotations, consts.ServiceAnnotationPIPPrefixIDDualStack[false])
 			service.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
 			assert.NoError(t, tracker.ReconcileInboundService(service))
 			assert.Equal(t, StateCreated, op.State, "a valid source-only correction must not rewrite the confirmed LB")
@@ -3490,6 +3502,13 @@ func TestInitializeFromClusterRecoversServingNICPolicyAfterRejectedUpdate(t *tes
 			for _, group := range cloud.groups {
 				assert.Equal(t, armnetwork.SecurityRuleAccessAllow,
 					nsgTestAccess(t, group.Properties.SecurityRules, scenario.denied, scenario.podB, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+			if scenario.name == "rejected prefix change" {
+				key := consts.ServiceAnnotationPIPPrefixIDDualStack[false]
+				service.Annotations[key] = strings.ToUpper(*pip.Properties.PublicIPPrefix.ID)
+				assert.NoError(t, tracker.ReconcileInboundService(service), "removing the annotation did not change the allocated prefix")
+				service.Annotations[key] += "-other"
+				assert.ErrorAs(t, tracker.ReconcileInboundService(service), &rejected)
 			}
 			if scenario.orphan {
 				cloud.mu.Lock()

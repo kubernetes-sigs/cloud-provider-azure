@@ -357,7 +357,7 @@ func TestGetOwnedPublicIP_Mock(t *testing.T) {
 			mockPIP.EXPECT().Get(gomock.Any(), "rg", "svc-lb-pip", nil).Return(tc.pip, tc.err)
 
 			dt := &DiffTracker{networkClientFactory: mockFactory, config: testConfig()}
-			got, err := dt.getOwnedPublicIP(context.Background(), "svc-lb-pip")
+			got, err := dt.getOwnedPublicIP(context.Background(), "svc-lb-pip", "")
 			if tc.wantErr {
 				assert.Error(t, err)
 				return

@@ -154,6 +154,26 @@ func TestReconcileInboundService(t *testing.T) {
 		assert.Empty(t, dt.NRPResources.Locations)
 	})
 
+	t.Run("a rejected prefix change cannot replace the serving source policy", func(t *testing.T) {
+		service := nsgKubeService("svc-lb", "20.0.0.0/8")
+		dt, _, _ := newNSGTestTracker(t, service)
+		op := dt.pendingServiceOps["svc-lb"]
+		accepted := op.Config.InboundConfig
+		service.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+		service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]] = "/subscriptions/network-sub/resourceGroups/network-rg/providers/Microsoft.Network/publicIPPrefixes/other"
+		var rejection *InboundConfigValidationError
+		if assert.ErrorAs(t, dt.ReconcileInboundService(service), &rejection) {
+			assert.Equal(t, "ServiceGatewayConfigurationRejected", rejection.Reason)
+		}
+		assert.Same(t, accepted, op.Config.InboundConfig)
+		assert.Empty(t, dt.dirtyNICPolicies)
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+		delete(service.Annotations, consts.ServiceAnnotationPIPPrefixIDDualStack[false])
+		assert.NoError(t, dt.ReconcileInboundService(service))
+		assert.Equal(t, "40.0.0.0/8", op.Config.InboundConfig.AllowedIPRanges[0].String())
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+	})
+
 	t.Run("adds a new service with provider identity", func(t *testing.T) {
 		dt := newTestDiffTracker()
 		service := newService("SERVICE-UID", 80)

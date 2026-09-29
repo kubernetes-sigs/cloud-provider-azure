@@ -159,10 +159,9 @@ func TestLoadBalancerEnsureEchoesExistingStatus(t *testing.T) {
 // specific reason (which part of the spec is unsupported) never reaches the user.
 func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 	tests := []struct {
-		name    string
-		mutate  func(*v1.Service)
-		reason  string
-		message string
+		name   string
+		mutate func(*v1.Service)
+		reason string
 	}{
 		{
 			name: "named targetPort",
@@ -179,6 +178,27 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 				}
 			},
 			reason: "UnsupportedInternalLoadBalancer",
+		},
+		{
+			name: "source ranges",
+			mutate: func(svc *v1.Service) {
+				svc.Spec.LoadBalancerSourceRanges = []string{"203.0.113.0/24"}
+			},
+			reason: "UnsupportedAccessRestriction",
+		},
+		{
+			name: "public IP name",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "my-pip"}
+			},
+			reason: "UnsupportedPublicIPSelection",
+		},
+		{
+			name: "reserved public IP tag",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "team=a,K8S-Azure-CCM-Managed=false"}
+			},
+			reason: "InvalidPIPTags",
 		},
 	}
 

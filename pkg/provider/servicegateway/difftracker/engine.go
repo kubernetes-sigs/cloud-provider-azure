@@ -143,6 +143,33 @@ func (dt *DiffTracker) DeleteInboundService(service *v1.Service) error {
 	return nil
 }
 
+// Check the allocation before accepting any part of an edit, including its NIC policy.
+func (dt *DiffTracker) validatePrefixLocked(name string, config *InboundConfig) error {
+	if config == nil || config.PIPPrefixID == "" {
+		return nil
+	}
+	prefix, allocated := dt.startupPIPPrefixes[name]
+	if op := dt.pendingServiceOps[name]; op != nil {
+		if op.State == StateDeletionPending || op.State == StateDeletionInProgress {
+			return nil
+		}
+		if op.allocatedPrefixID != "" {
+			prefix, allocated = op.allocatedPrefixID, true
+		} else if op.InFlightConfig != nil && op.InFlightConfig.InboundConfig != nil && !dt.NRPResources.LoadBalancers.Has(name) {
+			if !strings.EqualFold(config.PIPPrefixID, op.InFlightConfig.InboundConfig.PIPPrefixID) {
+				return fmt.Errorf("waiting for the in-flight Public IP allocation for %q", name)
+			}
+		}
+	}
+	if (allocated || dt.NRPResources.LoadBalancers.Has(name)) && !strings.EqualFold(config.PIPPrefixID, prefix) {
+		return &InboundConfigValidationError{
+			Reason:  "ServiceGatewayConfigurationRejected",
+			Message: "cannot change the Public IP prefix of an existing Service; revert the annotation or recreate the Service",
+		}
+	}
+	return nil
+}
+
 // AddService queues creation and recovers missing inbound operation state.
 // RP-owned default service names are reserved.
 func (dt *DiffTracker) AddService(config ServiceConfig) error {
@@ -170,6 +197,10 @@ func (dt *DiffTracker) AddService(config ServiceConfig) error {
 
 	// Check if service already exists in NRP
 	if config.IsInbound {
+		if err := dt.validatePrefixLocked(serviceName, config.InboundConfig); err != nil {
+			dt.mu.Unlock()
+			return err
+		}
 		dt.handleNICPolicyChangeLocked(config)
 		dt.K8sResources.Services.Insert(serviceName)
 		if dt.NRPResources.LoadBalancers.Has(serviceName) {
@@ -181,7 +212,8 @@ func (dt *DiffTracker) AddService(config ServiceConfig) error {
 				}
 				dt.pendingServiceOps[serviceName] = &ServiceOperationState{
 					ServiceName: serviceName, Config: config, State: state,
-					CreatedAt: time.Now(), CorrelationID: uuid.NewString(),
+					allocatedPrefixID: dt.startupPIPPrefixes[serviceName],
+					CreatedAt:         time.Now(), CorrelationID: uuid.NewString(),
 				}
 			}
 			dt.mu.Unlock()
@@ -423,6 +455,9 @@ func (dt *DiffTracker) UpdateService(config ServiceConfig) error {
 
 		if dt.isReservedServiceLocked(serviceName) {
 			return fmt.Errorf("ServiceGateway service name %q is reserved", serviceName)
+		}
+		if err := dt.validatePrefixLocked(serviceName, config.InboundConfig); err != nil {
+			return err
 		}
 		dt.handleNICPolicyChangeLocked(config)
 		dt.K8sResources.Services.Insert(serviceName)
@@ -1015,6 +1050,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 				opState.NextRetryAt = time.Time{}
 				opState.InFlightConfig = nil
 				opState.LastAppliedConfig = nil
+				opState.allocatedPrefixID = ""
 				opState.RetainedBackendPorts = nil
 				opState.NSGPrepared = false
 				opState.RecreateAfterDeletion = false

@@ -100,7 +100,10 @@ func TestAdmitInboundServiceAllowedIPRanges(t *testing.T) {
 			}
 			config, err := AdmitInboundService(service)
 			if tt.wantError {
-				assert.Error(t, err)
+				var validationErr *InboundConfigValidationError
+				if assert.ErrorAs(t, err, &validationErr) {
+					assert.Equal(t, consts.ServiceGatewayInvalidSourceRangesReason, validationErr.Reason)
+				}
 				assert.Nil(t, config)
 				return
 			}
@@ -427,6 +430,85 @@ func TestBuildInboundServiceResources_WithConfig(t *testing.T) {
 	assert.Contains(t, servicesDTO.Services[0].LoadBalancerBackendPools[0].ID, "/subscriptions/network-sub/")
 	assert.Contains(t, servicesDTO.Services[0].Service, "service-uid-123-lb")
 	assert.Equal(t, Inbound, servicesDTO.Services[0].ServiceType)
+}
+
+const testPrefixID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPPrefixes/prefix"
+
+func TestPublicIPPrefixID_FollowsTheServiceFamily(t *testing.T) {
+	svc := func(family v1.IPFamily, annotations map[string]string) *v1.Service {
+		return &v1.Service{
+			ObjectMeta: metav1.ObjectMeta{Annotations: annotations},
+			Spec:       v1.ServiceSpec{IPFamilies: []v1.IPFamily{family}},
+		}
+	}
+	both := map[string]string{
+		consts.ServiceAnnotationPIPPrefixIDDualStack[false]: "v4-prefix",
+		consts.ServiceAnnotationPIPPrefixIDDualStack[true]:  "v6-prefix",
+	}
+	assert.Equal(t, "v4-prefix", publicIPPrefixID(svc(v1.IPv4Protocol, both)))
+	assert.Equal(t, "v6-prefix", publicIPPrefixID(svc(v1.IPv6Protocol, both)))
+	assert.Equal(t, "v4-prefix", publicIPPrefixID(svc(v1.IPv6Protocol, map[string]string{
+		consts.ServiceAnnotationPIPPrefixIDDualStack[false]: "v4-prefix",
+	})), "an IPv6 Service falls back to the plain annotation")
+	assert.Empty(t, publicIPPrefixID(svc(v1.IPv4Protocol, map[string]string{
+		consts.ServiceAnnotationPIPPrefixIDDualStack[true]: "v6-prefix",
+	})))
+}
+
+func TestBuildInboundServiceResources_PublicIPSettings(t *testing.T) {
+	config := &InboundConfig{
+		FrontendPorts: []PortMapping{{Port: 80, Protocol: "TCP"}},
+		BackendPorts:  []PortMapping{{Port: 8080, Protocol: "TCP"}},
+		PIPTags:       map[string]string{"team": "a"},
+		IPTags:        map[string]string{"RoutingPreference": "Internet"},
+		DNSLabel:      ptr.To("app"),
+	}
+
+	pip, _, _, err := buildInboundServiceResources("svc-uid-lb", config, testConfig())
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]*string{
+		"team":                             ptr.To("a"),
+		consts.ServiceGatewayManagedTagKey: ptr.To(consts.ServiceGatewayManagedTagValue),
+	}, pip.Tags)
+	assert.Equal(t, []*armnetwork.IPTag{{IPTagType: ptr.To("RoutingPreference"), Tag: ptr.To("Internet")}}, pip.Properties.IPTags)
+	assert.Equal(t, "app", *pip.Properties.DNSSettings.DomainNameLabel)
+	assert.Nil(t, pip.Properties.PublicIPPrefix)
+
+	config.IPTags, config.DNSLabel, config.PIPPrefixID = nil, ptr.To(""), testPrefixID
+	pip, _, _, err = buildInboundServiceResources("svc-uid-lb", config, testConfig())
+	assert.NoError(t, err)
+	assert.Nil(t, pip.Properties.IPTags)
+	assert.Nil(t, pip.Properties.DNSSettings)
+	assert.True(t, ownsPublicIP(&pip))
+	assert.Equal(t, testPrefixID, *pip.Properties.PublicIPPrefix.ID)
+}
+
+func TestAdmitInboundService_PublicIPSettings(t *testing.T) {
+	svc := newInboundService("service-uid")
+	svc.Annotations = map[string]string{
+		consts.ServiceAnnotationAzurePIPTags:      "team = a",
+		consts.ServiceAnnotationIPTagsForPublicIP: "RoutingPreference=Internet",
+		consts.ServiceAnnotationDNSLabelName:      " app ",
+		consts.ServiceAnnotationAllowedIPRanges:   "10.0.0.0/8",
+	}
+	config, err := AdmitInboundService(svc)
+	if !assert.NoError(t, err) || !assert.NotNil(t, config) {
+		return
+	}
+	assert.Equal(t, map[string]string{"team": "a"}, config.PIPTags)
+	assert.Equal(t, map[string]string{"RoutingPreference": "Internet"}, config.IPTags)
+	assert.Equal(t, ptr.To("app"), config.DNSLabel)
+	if assert.Len(t, config.AllowedIPRanges, 1) {
+		assert.Equal(t, "10.0.0.0/8", config.AllowedIPRanges[0].String())
+	}
+
+	svc.Annotations = map[string]string{consts.ServiceAnnotationIPTagsForPublicIP: ""}
+	config, err = AdmitInboundService(svc)
+	if assert.NoError(t, err) && assert.NotNil(t, config) {
+		assert.Equal(t, map[string]string{}, config.IPTags)
+		assert.Nil(t, config.DNSLabel)
+		assert.Nil(t, config.PIPTags)
+	}
 }
 
 func TestBuildInboundServiceResources_NilConfig(t *testing.T) {
@@ -975,6 +1057,58 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 	}{
 		{"sessionAffinity ClientIP", func(s *v1.Service) { s.Spec.SessionAffinity = v1.ServiceAffinityClientIP }, "UnsupportedSessionAffinity"},
 		{"loadBalancerIP", func(s *v1.Service) { s.Spec.LoadBalancerIP = "203.0.113.10" }, "UnsupportedLoadBalancerIP"},
+		{"loadBalancerSourceRanges", func(s *v1.Service) { s.Spec.LoadBalancerSourceRanges = []string{"203.0.113.0/24"} }, "UnsupportedAccessRestriction"},
+		{"source ranges mixing allow-all with a restriction", func(s *v1.Service) {
+			s.Spec.LoadBalancerSourceRanges = []string{"::/0", "203.0.113.0/24"}
+		}, "UnsupportedAccessRestriction"},
+		{"IPv6 allow-all on an IPv4 Service", func(s *v1.Service) { s.Spec.LoadBalancerSourceRanges = []string{"::/0"} }, "UnsupportedAccessRestriction"},
+		{"unmasked /0", func(s *v1.Service) { s.Spec.LoadBalancerSourceRanges = []string{"10.0.0.0/0"} }, "UnsupportedAccessRestriction"},
+		{"source ranges annotation", func(s *v1.Service) {
+			s.Annotations = map[string]string{v1.AnnotationLoadBalancerSourceRangesKey: "203.0.113.0/24"}
+		}, "UnsupportedAccessRestriction"},
+		{"restrictive annotation next to an allow-all spec", func(s *v1.Service) {
+			s.Spec.LoadBalancerSourceRanges = []string{"0.0.0.0/0"}
+			s.Annotations = map[string]string{v1.AnnotationLoadBalancerSourceRangesKey: "203.0.113.0/24"}
+		}, "UnsupportedAccessRestriction"},
+		{"empty source ranges annotation", func(s *v1.Service) {
+			s.Annotations = map[string]string{v1.AnnotationLoadBalancerSourceRangesKey: ""}
+		}, "UnsupportedAccessRestriction"},
+		{"unparsable source range", func(s *v1.Service) {
+			s.Annotations = map[string]string{v1.AnnotationLoadBalancerSourceRangesKey: "not-a-range"}
+		}, "UnsupportedAccessRestriction"},
+		{"NIC allow-all does not override a legacy restriction", func(s *v1.Service) {
+			s.Annotations = map[string]string{
+				v1.AnnotationLoadBalancerSourceRangesKey: "10.0.0.0/8",
+				consts.ServiceAnnotationAllowedIPRanges:  "0.0.0.0/0",
+			}
+		}, "UnsupportedAccessRestriction"},
+		{"deny all except source ranges", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges: "true"}
+		}, "UnsupportedAccessRestriction"},
+		{"allowed service tags", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationAllowedServiceTags: "AzureCloud"}
+		}, "UnsupportedAccessRestriction"},
+		{"port without a load-balancing rule", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule): "true"}
+		}, "UnsupportedAccessRestriction"},
+		{"IPv4 address annotation", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10"}
+		}, "UnsupportedPublicIPSelection"},
+		{"PIP name", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "my-pip"}
+		}, "UnsupportedPublicIPSelection"},
+		{"IPv6 PIP name", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[true]: "my-pip-v6"}
+		}, "UnsupportedPublicIPSelection"},
+		{"malformed PIP prefix", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationPIPPrefixIDDualStack[false]: "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/p"}
+		}, "InvalidPublicIPPrefix"},
+		{"PIP prefix with IP tags", func(s *v1.Service) {
+			s.Annotations = map[string]string{
+				consts.ServiceAnnotationPIPPrefixIDDualStack[false]: testPrefixID,
+				consts.ServiceAnnotationIPTagsForPublicIP:           "RoutingPreference=Internet",
+			}
+		}, "ConflictingPublicIPSettings"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := base()
@@ -996,6 +1130,86 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotNil(t, config)
 	})
+
+	t.Run("settings that restrict nothing are admitted", func(t *testing.T) {
+		svc := base()
+		svc.Spec.LoadBalancerSourceRanges = []string{"0.0.0.0/0", "::/0"}
+		svc.Annotations = map[string]string{
+			consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges:       "false",
+			consts.ServiceAnnotationPIPNameDualStack[false]:                     "",
+			consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule): "false",
+		}
+		config, err := AdmitInboundService(svc)
+		assert.NoError(t, err)
+		assert.NotNil(t, config)
+	})
+
+	t.Run("allow-all annotations are admitted", func(t *testing.T) {
+		svc := base()
+		svc.Annotations = map[string]string{
+			v1.AnnotationLoadBalancerSourceRangesKey: " 0.0.0.0/0 ",
+			consts.ServiceAnnotationAllowedIPRanges:  "0.0.0.0/0, ::/0",
+		}
+		config, err := AdmitInboundService(svc)
+		assert.NoError(t, err)
+		assert.NotNil(t, config)
+	})
+
+	t.Run("a PIP prefix is admitted", func(t *testing.T) {
+		svc := base()
+		svc.Annotations = map[string]string{consts.ServiceAnnotationPIPPrefixIDDualStack[false]: testPrefixID}
+		config, err := AdmitInboundService(svc)
+		assert.NoError(t, err)
+		if assert.NotNil(t, config) {
+			assert.Equal(t, testPrefixID, config.PIPPrefixID)
+		}
+	})
+
+	t.Run("a prefix cannot also request clearing IP tags", func(t *testing.T) {
+		svc := base()
+		svc.Annotations = map[string]string{
+			consts.ServiceAnnotationPIPPrefixIDDualStack[false]: testPrefixID,
+			consts.ServiceAnnotationIPTagsForPublicIP:           "",
+		}
+		_, err := AdmitInboundService(svc)
+		var validationErr *InboundConfigValidationError
+		if assert.ErrorAs(t, err, &validationErr) {
+			assert.Equal(t, "ConflictingPublicIPSettings", validationErr.Reason)
+		}
+	})
+
+	t.Run("IPv6 allow-all on an IPv6 Service is admitted", func(t *testing.T) {
+		svc := base()
+		svc.Spec.IPFamilies = []v1.IPFamily{v1.IPv6Protocol}
+		svc.Spec.LoadBalancerSourceRanges = []string{"::/0"}
+		config, err := AdmitInboundService(svc)
+		assert.NoError(t, err)
+		assert.NotNil(t, config)
+	})
+}
+
+func TestAdmitInboundService_InvalidPublicIPTags(t *testing.T) {
+	for _, tc := range []struct{ annotation, value, reason string }{
+		{consts.ServiceAnnotationAzurePIPTags, "a=b,broken", "InvalidPIPTags"},
+		{consts.ServiceAnnotationAzurePIPTags, "team=a, Team=b", "InvalidPIPTags"},
+		{consts.ServiceAnnotationAzurePIPTags, "k8s-Azure-Service=other", "InvalidPIPTags"},
+		{consts.ServiceAnnotationAzurePIPTags, "kubernetes-cluster-name=other", "InvalidPIPTags"},
+		{consts.ServiceAnnotationAzurePIPTags, "k8s-azure-ccm-managed=false", "InvalidPIPTags"},
+		{consts.ServiceAnnotationIPTagsForPublicIP, "FirstPartyUsage=a,firstpartyusage=b", "InvalidIPTags"},
+		{consts.ServiceAnnotationIPTagsForPublicIP, "=empty", "InvalidIPTags"},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			svc := newInboundService("service-uid")
+			svc.Annotations = map[string]string{tc.annotation: tc.value}
+			config, err := AdmitInboundService(svc)
+			assert.Nil(t, config)
+			var validationErr *InboundConfigValidationError
+			if assert.ErrorAs(t, err, &validationErr) {
+				assert.Equal(t, tc.reason, validationErr.Reason)
+				assert.Contains(t, validationErr.Message, tc.annotation)
+			}
+		})
+	}
 }
 
 // TestAdmitInboundService_RejectsInternalLoadBalancerCaseInsensitively pins the shared admission

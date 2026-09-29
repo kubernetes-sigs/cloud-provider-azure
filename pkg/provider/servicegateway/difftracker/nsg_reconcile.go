@@ -415,7 +415,7 @@ func (dt *DiffTracker) discoverNICPolicies(ctx context.Context, nodes map[string
 					rejectedServices[uid] = false
 					if registered && service != nil && service.Spec.Type == v1.ServiceTypeLoadBalancer &&
 						service.DeletionTimestamp == nil && service.Spec.LoadBalancerClass == nil {
-						_, admissionErr := AdmitInboundService(service)
+						_, admissionErr := dt.admitRegisteredService(uid, service)
 						rejectedServices[uid] = admissionErr != nil
 					}
 				}
@@ -676,6 +676,16 @@ func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.Lo
 	return config, nil
 }
 
+func (dt *DiffTracker) admitRegisteredService(name string, service *v1.Service) (*InboundConfig, error) {
+	inbound, err := AdmitInboundService(service)
+	if err != nil {
+		return nil, err
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	return inbound, dt.validatePrefixLocked(name, inbound)
+}
+
 func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Service, loadBalancers map[string]*armnetwork.LoadBalancer, pipNameToIP map[string]string, policies map[string][]nsgService) {
 	var published map[string]sets.Set[string]
 	for uid, service := range services {
@@ -686,7 +696,7 @@ func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Se
 		registered := dt.NRPResources.LoadBalancers.Has(uid)
 		dt.mu.Unlock()
 		if registered {
-			inbound, err := AdmitInboundService(service)
+			inbound, err := dt.admitRegisteredService(uid, service)
 			if err != nil {
 				dt.logger.Error(err, "Kept a Service rejected by inbound admission without provisioning or changing it", "serviceUID", uid)
 				dt.mu.Lock()
@@ -725,7 +735,8 @@ func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Se
 				// Observed serving state is not permission to apply the rejected desired spec.
 				op := &ServiceOperationState{
 					ServiceName: uid, Config: config, State: StateCreated, LastAppliedConfig: &config,
-					CreatedAt: time.Now(), CorrelationID: uuid.NewString(),
+					allocatedPrefixID: dt.startupPIPPrefixes[uid],
+					CreatedAt:         time.Now(), CorrelationID: uuid.NewString(),
 				}
 				for _, policy := range policies[uid] {
 					if !slices.ContainsFunc(policy.addresses, func(ip netip.Addr) bool { return published[uid].Has(ip.String()) }) {

@@ -68,6 +68,7 @@ func TestDiffTrackerConfig(t *testing.T) {
 	config.VnetResourceGroup = "vnet-resource-group"
 	config.SecurityGroupName = "cluster-nsg"
 	config.SecurityGroupResourceGroup = "nsg-resource-group"
+	config.EnableIPTagMutationForExistingPublicIP = true
 
 	diffTrackerConfig := diffTrackerConfig(config)
 
@@ -79,6 +80,7 @@ func TestDiffTrackerConfig(t *testing.T) {
 	assert.Equal(t, "vnet-resource-group", diffTrackerConfig.VNetResourceGroup)
 	assert.Equal(t, "cluster-nsg", diffTrackerConfig.SecurityGroupName)
 	assert.Equal(t, "nsg-resource-group", diffTrackerConfig.SecurityGroupResourceGroup)
+	assert.True(t, diffTrackerConfig.EnableIPTagMutationForExistingPublicIP)
 	assert.Contains(t, diffTrackerConfig.ServiceGatewayResourceID(), "/subscriptions/network-subscription/")
 	assert.Equal(t, 400*time.Millisecond, diffTrackerConfig.LocationsUpdateInterval,
 		"an unset serviceGatewayLocationsUpdateIntervalInMilliseconds must default to 400ms")
@@ -172,12 +174,13 @@ func TestRuntimeStart(t *testing.T) {
 	tracker := &difftracker.DiffTracker{}
 	initializeRuntimeDiffTracker = func(
 		ctx context.Context,
-		_ difftracker.Config,
+		config difftracker.Config,
 		_ azclient.ClientFactory,
 		factory azclient.ClientFactory,
 		nodes difftracker.NSGNodeProvider,
 		_ kubernetes.Interface,
 	) (*difftracker.DiffTracker, error) {
+		assert.Equal(t, "cluster", config.ClusterName)
 		runtimeCtx = ctx
 		computeClientFactory, nodeProvider = factory, nodes
 		return tracker, nil
@@ -192,6 +195,7 @@ func TestRuntimeStart(t *testing.T) {
 	factory := mock_azclient.NewMockClientFactory(gomock.NewController(t))
 	nodes := &struct{ difftracker.NSGNodeProvider }{}
 	runtime := NewRuntime(providerconfig.Config{ServiceGatewayEnabled: true}, nil, factory, nodes, kubeClient)
+	runtime.SetClusterName("cluster")
 	runtime.SetEventRecorder(record.NewFakeRecorder(1))
 
 	ctx, cancel := context.WithCancel(context.Background())

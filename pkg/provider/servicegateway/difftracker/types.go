@@ -18,7 +18,9 @@ package difftracker
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,6 +126,13 @@ type InboundConfig struct {
 	// AllowedIPRanges is nil when the Service has no source policy.
 	AllowedIPRanges      []netip.Prefix
 	InvalidAllowedRanges string
+
+	PIPTags map[string]string
+	// Nil preserves existing IP tags; an explicit empty map clears them.
+	IPTags map[string]string
+	// DNSLabel is the azure-dns-label-name annotation; nil when absent, "" removes the label.
+	DNSLabel    *string
+	PIPPrefixID string
 }
 
 // OutboundConfig contains NAT Gateway configuration for outbound services
@@ -138,18 +147,18 @@ type OutboundConfig struct {
 	IPFamilies []string
 }
 
-// Equals returns true if two InboundConfigs describe the same desired LB shape.
-// Used by UpdateService to short-circuit no-op reconciles.
-// Comparison is order-sensitive for FrontendPorts/BackendPorts because the
-// position of a port determines its pairing with a backend port in
-// buildInboundServiceResources.
+// Equals returns true if two InboundConfigs describe the same desired LB shape and Public IP settings.
 func (c *InboundConfig) Equals(other *InboundConfig) bool {
-	if c == nil && other == nil {
-		return true
-	}
 	if c == nil || other == nil {
-		return false
+		return c == other
 	}
+	return c.sameLoadBalancer(other) && maps.Equal(c.PIPTags, other.PIPTags) &&
+		(c.IPTags == nil) == (other.IPTags == nil) && maps.Equal(c.IPTags, other.IPTags) &&
+		strPtrEqual(c.DNSLabel, other.DNSLabel) && strings.EqualFold(c.PIPPrefixID, other.PIPPrefixID)
+}
+
+// Port order matters because each frontend port is paired with the backend port at the same index.
+func (c *InboundConfig) sameLoadBalancer(other *InboundConfig) bool {
 	if !portMappingsEqual(c.FrontendPorts, other.FrontendPorts) {
 		return false
 	}
@@ -171,10 +180,7 @@ func (c *InboundConfig) Equals(other *InboundConfig) bool {
 	if !stringSlicesEqual(c.IPFamilies, other.IPFamilies) {
 		return false
 	}
-	if !stringSlicesEqual(c.NamedTargetPorts, other.NamedTargetPorts) {
-		return false
-	}
-	return true
+	return stringSlicesEqual(c.NamedTargetPorts, other.NamedTargetPorts)
 }
 
 func stringSlicesEqual(a, b []string) bool {
@@ -366,6 +372,8 @@ type ServiceOperationState struct {
 	// LastAppliedConfig is the configuration last successfully applied to Azure.
 	// Used by UpdateService to short-circuit no-op updates.
 	LastAppliedConfig *ServiceConfig
+	// The allocation survives removal of the prefix annotation.
+	allocatedPrefixID string
 	// NSGPrepared permits a protected LB update for the current accepted configuration.
 	NSGPrepared bool
 	// RetainedBackendPorts covers recovered and retired-attempt ports, not a confirmed LB configuration.
@@ -478,6 +486,8 @@ type DiffTracker struct {
 	// to the InternalIPs its endpoints are registered under. Cleared by CompleteStartupReconciliation.
 	// Guarded by mu.
 	startupNodeIPs map[string][]string
+	// Only used before the workers start, while the Service operations are seeded.
+	startupPIPPrefixes map[string]string
 
 	// Engine state management
 	pendingServiceOps       map[string]*ServiceOperationState

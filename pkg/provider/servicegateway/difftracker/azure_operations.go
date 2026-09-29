@@ -69,6 +69,19 @@ import (
 // createOrUpdateManagedPublicIP creates or updates a Public IP and returns the Azure response.
 func (dt *DiffTracker) createOrUpdateManagedPublicIP(ctx context.Context, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
 	pipName := ptr.Deref(pip.Name, "")
+	existing, err := dt.managedPublicIPForWrite(ctx, pipName)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		pip.Tags = existing.Tags
+		pip.Etag = existing.Etag
+	}
+	return dt.putManagedPublicIP(ctx, pipName, pip)
+}
+
+// Only a confirmed 404 permits creation; an existing unmarked IP must not be adopted.
+func (dt *DiffTracker) managedPublicIPForWrite(ctx context.Context, pipName string) (*armnetwork.PublicIPAddress, error) {
 	if pipName == "" {
 		return nil, fmt.Errorf("createOrUpdateManagedPublicIP: pip name is empty")
 	}
@@ -79,23 +92,25 @@ func (dt *DiffTracker) createOrUpdateManagedPublicIP(ctx context.Context, pip ar
 	_, kind, _ := serviceIdentity(serviceName)
 	existing, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, dt.config.ResourceGroup, pipName, nil)
 	if err != nil {
-		if exists, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr != nil || exists {
-			return nil, fmt.Errorf("reading Public IP %q before creation: %w", pipName, err)
+		if exists, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr == nil && !exists {
+			return nil, nil
 		}
-	} else {
-		if existing == nil {
-			return nil, fmt.Errorf("reading Public IP %q before creation returned no resource", pipName)
-		}
-		if !ownsPublicIP(existing) {
-			ownershipErr := fmt.Errorf("public IP %q is not marked as CCM-managed", pipName)
-			if kind == Outbound {
-				return nil, egressRejectedError{ownershipErr}
-			}
-			return nil, ownershipErr
-		}
-		pip.Tags = existing.Tags
-		pip.Etag = existing.Etag
+		return nil, fmt.Errorf("reading Public IP %q before write: %w", pipName, err)
 	}
+	if existing == nil {
+		return nil, fmt.Errorf("reading Public IP %q before write returned no resource", pipName)
+	}
+	if !ownsPublicIP(existing) {
+		ownershipErr := fmt.Errorf("public IP %q is not marked as CCM-managed", pipName)
+		if kind == Outbound {
+			return nil, egressRejectedError{ownershipErr}
+		}
+		return nil, ownershipErr
+	}
+	return existing, nil
+}
+
+func (dt *DiffTracker) putManagedPublicIP(ctx context.Context, pipName string, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
 	dt.logger.V(2).Info("Creating or updating public IP", "pip", pipName, "resourceGroup", dt.config.ResourceGroup)
 
 	response, err := dt.networkClientFactory.GetPublicIPAddressClient().CreateOrUpdate(ctx, dt.config.ResourceGroup, pipName, pip)
@@ -123,7 +138,7 @@ func (dt *DiffTracker) deletePublicIP(ctx context.Context, pipResourceGroup stri
 
 // deleteOwnedPublicIP returns true only when an owned address was deleted.
 func (dt *DiffTracker) deleteOwnedPublicIP(ctx context.Context, pipName string) (bool, error) {
-	pip, err := dt.getOwnedPublicIP(ctx, pipName)
+	pip, err := dt.getOwnedPublicIP(ctx, pipName, "")
 	if err != nil || pip == nil {
 		return false, err
 	}
@@ -137,7 +152,7 @@ func (dt *DiffTracker) deleteOwnedPublicIP(ctx context.Context, pipName string) 
 	return true, nil
 }
 
-func (dt *DiffTracker) getOwnedPublicIP(ctx context.Context, pipName string) (*armnetwork.PublicIPAddress, error) {
+func (dt *DiffTracker) getOwnedPublicIP(ctx context.Context, pipName, owner string) (*armnetwork.PublicIPAddress, error) {
 	if pipName == "" {
 		return nil, fmt.Errorf("getOwnedPublicIP: pip name is empty")
 	}
@@ -155,6 +170,19 @@ func (dt *DiffTracker) getOwnedPublicIP(ctx context.Context, pipName string) (*a
 	if !ownsPublicIP(pip) {
 		dt.logger.V(2).Info("Kept Public IP without matching CCM-managed marker", "publicIP", pipName)
 		return nil, nil
+	}
+	if name, valid := identityFromPublicIPName(pipName); valid && strings.HasSuffix(name, consts.ServiceGatewayInboundNameSuffix) {
+		if !matchesInboundOwner(pip.Tags, owner, dt.config.ClusterName) ||
+			pip.Name != nil && !strings.EqualFold(*pip.Name, pipName) ||
+			pip.ID != nil && !strings.EqualFold(*pip.ID, managedPublicIPID(pipName, dt.config)) {
+			return nil, nil
+		}
+		if p := pip.Properties; p != nil && (p.NatGateway != nil || p.IPConfiguration != nil) {
+			if p.IPConfiguration != nil && strings.EqualFold(derefString(p.IPConfiguration.ID), inboundFrontendID(name, dt.config)) {
+				return nil, fmt.Errorf("public IP %q is still attached to the Service frontend", pipName)
+			}
+			return nil, nil
+		}
 	}
 	return pip, nil
 }
@@ -194,12 +222,20 @@ func withNATGatewayETag(ctx context.Context, natGatewayName string, etag *string
 	return withResourceETag(ctx, fmt.Sprintf("BYO NAT Gateway %q", natGatewayName), etag)
 }
 
-func withResourceETag(ctx context.Context, resource string, etag *string) (context.Context, error) {
+func resourceETag(resource string, etag *string) (string, error) {
 	version := strings.TrimSpace(ptr.Deref(etag, ""))
-	if version == "" || version == "*" {
-		return nil, fmt.Errorf("%s was read without a usable ETag", resource)
+	if version == "" || version == consts.ETagAny {
+		return "", fmt.Errorf("%s was read without a usable ETag", resource)
 	}
-	return policy.WithHTTPHeader(ctx, http.Header{"If-Match": {version}}), nil
+	return version, nil
+}
+
+func withResourceETag(ctx context.Context, resource string, etag *string) (context.Context, error) {
+	version, err := resourceETag(resource, etag)
+	if err != nil {
+		return nil, err
+	}
+	return policy.WithHTTPHeader(ctx, http.Header{consts.IfMatchHeader: {version}}), nil
 }
 
 func isResponseForMethod(respErr *azcore.ResponseError, method string) bool {

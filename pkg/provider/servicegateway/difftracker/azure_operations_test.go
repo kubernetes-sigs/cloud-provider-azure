@@ -916,6 +916,106 @@ func TestPublicIPConditionalDeletion(t *testing.T) {
 	}
 }
 
+func TestInboundPublicIPVersionedUpdate(t *testing.T) {
+	const name = "svc-lb"
+	for _, tc := range []struct {
+		name     string
+		replaced bool
+	}{
+		{name: "clear IP tags with asynchronous completion"},
+		{name: "concurrent edit", replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := testConfig()
+			config.ClusterName = "cluster"
+			config.EnableIPTagMutationForExistingPublicIP = true
+			request := makeInboundConfig(80)
+			request.IPTags = map[string]string{}
+			desired, _, _, err := buildInboundServiceResources(name, request, config)
+			if !assert.NoError(t, err) {
+				return
+			}
+			current := nsgCopy(desired)
+			current.Etag = ptr.To("current")
+			current.Properties.IPAddress = ptr.To("192.0.2.10")
+			current.Properties.IPTags = ipTagsFromMap(map[string]string{"FirstPartyUsage": "/Prod"})
+			current.Properties.IPConfiguration = &armnetwork.IPConfiguration{ID: ptr.To(inboundFrontendID(name, config))}
+			current.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			var methods []string
+			transport := armNetworkTransportFunc(func(req *http.Request) (*http.Response, error) {
+				methods = append(methods, req.Method)
+				status := http.StatusOK
+				headers := http.Header{"Content-Type": {"application/json"}}
+				var response any = current
+				switch req.Method {
+				case http.MethodGet:
+					assert.Empty(t, req.Header.Get("If-Match"))
+					if req.URL.Path == "/operations/pip-update" {
+						response = map[string]string{"status": "Succeeded"}
+					} else {
+						assert.Equal(t, *desired.ID, req.URL.Path)
+					}
+				case http.MethodPut:
+					assert.Equal(t, *desired.ID, req.URL.Path)
+					assert.Equal(t, "current", req.Header.Get("If-Match"))
+					var sent armnetwork.PublicIPAddress
+					if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {
+						return nil, err
+					}
+					assert.True(t, ownsPublicIP(&sent))
+					assert.Equal(t, "ns/svc", derefString(sent.Tags[consts.ServiceTagKey]))
+					assert.Equal(t, "cluster", derefString(sent.Tags[consts.ClusterNameKey]))
+					if assert.NotNil(t, sent.Properties) {
+						assert.Equal(t, []*armnetwork.IPTag{}, sent.Properties.IPTags)
+					}
+					if tc.replaced {
+						status = http.StatusPreconditionFailed
+					} else {
+						status = http.StatusCreated
+						headers.Set("Azure-AsyncOperation", "https://management.azure.com/operations/pip-update")
+						current = sent
+						current.Etag = ptr.To("new")
+						response = map[string]any{"properties": map[string]string{"provisioningState": "Updating"}}
+					}
+				default:
+					return nil, fmt.Errorf("unexpected request %s", req.Method)
+				}
+				if status >= 400 {
+					response = map[string]any{"error": map[string]string{"code": http.StatusText(status), "message": "test response"}}
+				}
+				body, err := json.Marshal(response)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: status, Header: headers,
+					Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
+			})
+			client, err := publicipaddressclient.New("sub", fakeCredential{}, &arm.ClientOptions{
+				ClientOptions: azcore.ClientOptions{Transport: transport, Retry: policy.RetryOptions{MaxRetries: -1}},
+			})
+			if !assert.NoError(t, err) {
+				return
+			}
+			factory := mock_azclient.NewMockClientFactory(gomock.NewController(t))
+			factory.EXPECT().GetPublicIPAddressClient().Return(client).AnyTimes()
+			dt := &DiffTracker{networkClientFactory: factory, config: config}
+			result, err := newTestServiceUpdater(dt).reconcileInboundPublicIP(context.Background(), desired, request, "ns/svc", false)
+			if tc.replaced {
+				assert.Equal(t, []string{http.MethodGet, http.MethodPut}, methods)
+				var conflict *azcore.ResponseError
+				if assert.ErrorAs(t, err, &conflict) {
+					assert.Equal(t, http.StatusPreconditionFailed, conflict.StatusCode)
+				}
+				assert.False(t, isTerminalError(err))
+			} else if assert.NoError(t, err) && assert.NotNil(t, result) {
+				assert.Equal(t, []string{http.MethodGet, http.MethodPut, http.MethodGet, http.MethodGet}, methods)
+				assert.Equal(t, "new", derefString(result.Etag))
+				assert.Equal(t, []*armnetwork.IPTag{}, result.Properties.IPTags)
+			}
+		})
+	}
+}
+
 func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 	const address = "20.1.2.3"
 	for _, tc := range []struct {
@@ -926,6 +1026,10 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 		wantErr     bool
 	}{
 		{name: "owned", wantWrites: 1, wantDeletes: 1, wantGone: true},
+		{name: "matching owners", wantWrites: 1, wantDeletes: 1, wantGone: true},
+		{name: "foreign cluster"},
+		{name: "foreign service"},
+		{name: "another frontend"},
 		{name: "untagged"},
 		{name: "legacy marker"},
 		{name: "missing ETag", wantErr: true},
@@ -942,6 +1046,15 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 			pipName := PublicIPName(serviceName)
 			live := publicIPWithAddress(address)
 			switch tc.name {
+			case "matching owners":
+				live.Tags[consts.ClusterNameKey] = ptr.To("cluster")
+				live.Tags[consts.ServiceTagKey] = ptr.To(svc.Namespace + "/" + svc.Name)
+			case "foreign cluster":
+				live.Tags[consts.LegacyClusterNameKey] = ptr.To("not-our-cluster")
+			case "foreign service":
+				live.Tags[consts.ServiceTagKey] = ptr.To("other/svc")
+			case "another frontend":
+				live.Properties.IPConfiguration = &armnetwork.IPConfiguration{ID: ptr.To(inboundFrontendID("other-lb", testConfig()))}
 			case "untagged":
 				live.Tags = nil
 			case "legacy marker":
@@ -1015,6 +1128,7 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 			lb.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(nil)
 			sgw.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
 			dt := deletionTestDiffTracker(kube, factory)
+			dt.config.ClusterName = "cluster"
 			dt.pendingServiceOps[serviceName].Config.Namespace = svc.Namespace
 			dt.pendingServiceOps[serviceName].Config.Name = svc.Name
 			called := false

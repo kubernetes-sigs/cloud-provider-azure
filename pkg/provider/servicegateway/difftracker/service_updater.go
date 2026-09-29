@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"runtime/debug"
 	"strings"
@@ -34,6 +35,8 @@ import (
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
 
 // ServiceUpdater processes service creation/deletion in parallel
@@ -516,8 +519,7 @@ func (s *ServiceUpdater) createInboundService(serviceName string, config *Inboun
 		return
 	}
 
-	// Step 2: Create Public IP and capture the response to get the allocated IP address
-	pipResponse, err := s.diffTracker.createOrUpdateManagedPublicIP(ctx, pipResource)
+	pipResponse, err := s.reconcileInboundPublicIP(ctx, pipResource, config, svc.Namespace+"/"+svc.Name, true)
 	if err != nil {
 		httpStatus, errCode := extractAzureErrorInfo(err)
 		s.logger.V(4).Info("Could not create Public IP for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
@@ -526,6 +528,13 @@ func (s *ServiceUpdater) createInboundService(serviceName string, config *Inboun
 	}
 	pipName := PublicIPName(serviceName)
 	s.logger.V(5).Info("Created Public IP for inbound service", "serviceUID", serviceName, "publicIP", pipName)
+	if pipResponse != nil && pipResponse.Properties != nil && pipResponse.Properties.PublicIPPrefix != nil {
+		s.diffTracker.mu.Lock()
+		if op := s.diffTracker.pendingServiceOps[serviceName]; op != nil {
+			op.allocatedPrefixID = derefString(pipResponse.Properties.PublicIPPrefix.ID)
+		}
+		s.diffTracker.mu.Unlock()
+	}
 
 	// Extract IP address from PIP response
 	var pipIPAddress string
@@ -594,26 +603,14 @@ func (s *ServiceUpdater) createInboundService(serviceName string, config *Inboun
 	s.logger.V(2).Info("Created inbound service", "serviceUID", serviceName, "correlationID", correlationID)
 }
 
-// updateInboundService re-PUTs the LoadBalancer for an existing inbound service to apply
-// configuration changes (e.g., port edits). It is idempotent: re-running with the same
-// config produces no Azure changes. PIP and ServiceGateway service registration are NOT
-// touched here because:
-//   - the PIP allocation is independent of LB rules
-//   - the SGW Service entry references the LB backend pool (whose ID is stable across
-//     port edits), so the SGW state does not need to be re-pushed for port-only changes.
-//
-// If, in the future, port changes need to surface to NRP (e.g., for backend-port routing
-// metadata in the SGW Service DTO), call updateNRPSGWServices here as well.
+// The SGW registration references the same backend pool across port and metadata changes.
 func (s *ServiceUpdater) updateInboundService(serviceName string, config *InboundConfig, correlationID string) {
 	s.logger.V(5).Info("Started updating inbound service", "serviceUID", serviceName, "correlationID", correlationID)
 
 	ctx, cancel := context.WithTimeout(s.ctx, getNRPOperationTimeout())
 	defer cancel()
 
-	// Rebuild the LB ARM model from the new config. We discard the PIP and DTO portions
-	// because we are doing a port-only/spec update; the underlying PIP is unchanged and
-	// the SGW service registration (which references the backend pool by ID) is stable.
-	_, lbResource, _, err := buildInboundServiceResources(serviceName, config, s.diffTracker.config)
+	pipResource, lbResource, _, err := buildInboundServiceResources(serviceName, config, s.diffTracker.config)
 	if err != nil {
 		s.logger.V(4).Info("Could not build inbound service resources for update", "serviceUID", serviceName, "correlationID", correlationID, "err", err)
 		// Building resources only fails on deterministic, spec-driven validation errors
@@ -621,6 +618,18 @@ func (s *ServiceUpdater) updateInboundService(serviceName string, config *Inboun
 		// same spec cannot help, so mark the failure terminal; the engine parks the service
 		// (its existing Azure resources keep the last-applied config) until its spec changes.
 		s.onComplete(serviceName, false, newTerminalError(fmt.Errorf("failed to build inbound resources: %w", err)))
+		return
+	}
+
+	owner, metadataOnly := s.inboundUpdateInfo(serviceName, config)
+	if config != nil && (len(config.PIPTags) != 0 || config.DNSLabel != nil || config.IPTags != nil || config.PIPPrefixID != "") {
+		if _, err := s.reconcileInboundPublicIP(ctx, pipResource, config, owner, false); err != nil {
+			s.onComplete(serviceName, false, fmt.Errorf("failed to update Public IP: %w", err))
+			return
+		}
+	}
+	if metadataOnly {
+		s.onComplete(serviceName, true, nil)
 		return
 	}
 
@@ -638,6 +647,188 @@ func (s *ServiceUpdater) updateInboundService(serviceName string, config *Inboun
 
 	s.onComplete(serviceName, true, nil)
 	s.logger.V(2).Info("Updated inbound service", "serviceUID", serviceName, "correlationID", correlationID)
+}
+
+func (s *ServiceUpdater) inboundUpdateInfo(serviceName string, config *InboundConfig) (owner string, metadataOnly bool) {
+	dt := s.diffTracker
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	op := dt.pendingServiceOps[serviceName]
+	if op == nil {
+		return "", false
+	}
+	if op.Config.Namespace != "" && op.Config.Name != "" {
+		owner = op.Config.Namespace + "/" + op.Config.Name
+	}
+	// A prior ambiguous LB write must still be reconciled, even after a spec revert.
+	last := op.LastAppliedConfig
+	return owner, len(op.RetainedBackendPorts) == 0 && last != nil && last.InboundConfig != nil &&
+		config != nil && config.sameLoadBalancer(last.InboundConfig)
+}
+
+func (s *ServiceUpdater) reconcileInboundPublicIP(ctx context.Context, desired armnetwork.PublicIPAddress, config *InboundConfig, owner string, create bool) (*armnetwork.PublicIPAddress, error) {
+	dt := s.diffTracker
+	name := derefString(desired.Name)
+	current, err := dt.managedPublicIPForWrite(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if owner != "" {
+		desired.Tags[consts.ServiceTagKey] = to.Ptr(owner)
+	}
+	if dt.config.ClusterName != "" {
+		desired.Tags[consts.ClusterNameKey] = to.Ptr(dt.config.ClusterName)
+	}
+	if current == nil {
+		if !create {
+			return nil, fmt.Errorf("public IP %q not found for update", name)
+		}
+		if prefix := desired.Properties.PublicIPPrefix; prefix != nil {
+			if err := s.checkPublicIPPrefix(ctx, derefString(prefix.ID), *desired.Properties.PublicIPAddressVersion); err != nil {
+				return nil, err
+			}
+		}
+		return dt.putManagedPublicIP(ctx, name, desired)
+	}
+	if owner == "" || !matchesInboundOwner(current.Tags, owner, dt.config.ClusterName) {
+		return nil, fmt.Errorf("public IP %q has conflicting owner tags", name)
+	}
+	if !strings.EqualFold(derefString(current.ID), derefString(desired.ID)) || !strings.EqualFold(derefString(current.Name), name) {
+		return nil, fmt.Errorf("public IP %q returned an unexpected identity", name)
+	}
+	properties := current.Properties
+	if properties == nil || properties.NatGateway != nil {
+		return nil, fmt.Errorf("public IP %q is not available for an inbound load balancer", name)
+	}
+	serviceName, _ := identityFromPublicIPName(name)
+	if ref := properties.IPConfiguration; ref != nil && !strings.EqualFold(derefString(ref.ID), inboundFrontendID(serviceName, dt.config)) {
+		return nil, fmt.Errorf("public IP %q is not attached to the expected frontend", name)
+	}
+	failed := properties.ProvisioningState != nil && *properties.ProvisioningState == armnetwork.ProvisioningStateFailed
+	if !create && properties.IPConfiguration == nil || properties.ProvisioningState == nil ||
+		*properties.ProvisioningState != armnetwork.ProvisioningStateSucceeded && (!create || !failed) {
+		return nil, fmt.Errorf("public IP %q is not ready for reconciliation", name)
+	}
+	updated, changed, err := updateInboundPublicIP(current, desired.Tags, config, dt.config.EnableIPTagMutationForExistingPublicIP)
+	if err != nil {
+		return nil, err
+	}
+	if !changed && (!create || !failed) {
+		return current, nil
+	}
+	version, err := resourceETag(fmt.Sprintf("Public IP %q", name), current.Etag)
+	if err != nil {
+		return nil, err
+	}
+	// azclient derives If-Match from the PUT body. A context header would also condition the polling GETs.
+	updated.Etag = to.Ptr(version)
+	return dt.putManagedPublicIP(ctx, name, updated)
+}
+
+func (s *ServiceUpdater) checkPublicIPPrefix(ctx context.Context, prefixID string, version armnetwork.IPVersion) error {
+	id, err := arm.ParseResourceID(prefixID)
+	if err != nil {
+		return newTerminalError(fmt.Errorf("invalid Public IP prefix %s: %w", prefixID, err))
+	}
+	if !strings.EqualFold(id.SubscriptionID, s.diffTracker.config.networkResourceSubscriptionID()) {
+		return newTerminalError(fmt.Errorf("public IP prefix %s is outside the network subscription", prefixID))
+	}
+	prefix, err := s.diffTracker.networkClientFactory.GetPublicIPPrefixClient().Get(ctx, id.ResourceGroupName, id.Name, nil)
+	if err != nil {
+		return fmt.Errorf("reading public IP prefix %s: %w", prefixID, err)
+	}
+	if prefix == nil || prefix.Properties == nil || prefix.Properties.ProvisioningState == nil ||
+		*prefix.Properties.ProvisioningState != armnetwork.ProvisioningStateSucceeded || prefix.Properties.PublicIPAddressVersion == nil ||
+		prefix.Location == nil || prefix.SKU == nil || prefix.SKU.Name == nil || !strings.EqualFold(derefString(prefix.ID), prefixID) {
+		return fmt.Errorf("public IP prefix %s is not ready or its identity could not be verified", prefixID)
+	}
+	if *prefix.SKU.Name != armnetwork.PublicIPPrefixSKUNameStandardV2 {
+		return newTerminalError(fmt.Errorf("public IP prefix %s has SKU %s; ServiceGateway needs StandardV2", prefixID, *prefix.SKU.Name))
+	}
+	if *prefix.Properties.PublicIPAddressVersion != version {
+		return newTerminalError(fmt.Errorf("public IP prefix %s is %s but the Service needs %s", prefixID, *prefix.Properties.PublicIPAddressVersion, version))
+	}
+	if !strings.EqualFold(strings.ReplaceAll(*prefix.Location, " ", ""), strings.ReplaceAll(s.diffTracker.config.Location, " ", "")) {
+		return newTerminalError(fmt.Errorf("public IP prefix %s is in %s but the cluster is in %s", prefixID, *prefix.Location, s.diffTracker.config.Location))
+	}
+	return nil
+}
+
+// Build a request from the observed version without modifying its maps or nested properties.
+func updateInboundPublicIP(current *armnetwork.PublicIPAddress, tags map[string]*string, config *InboundConfig, allowIPTagMutation bool) (armnetwork.PublicIPAddress, bool, error) {
+	pip := *current
+	properties := *current.Properties
+	pip.Properties = &properties
+	changed := false
+	if config != nil {
+		if config.PIPPrefixID != "" && (properties.PublicIPPrefix == nil || !strings.EqualFold(derefString(properties.PublicIPPrefix.ID), config.PIPPrefixID)) {
+			return pip, false, newTerminalError(errors.New("cannot change the Public IP prefix of an existing Service; revert the annotation or recreate the Service"))
+		}
+		if config.IPTags != nil {
+			existing := ipTagMap(properties.IPTags)
+			if !maps.Equal(existing, config.IPTags) {
+				if !allowIPTagMutation || properties.PublicIPPrefix != nil || !onlyFirstPartyUsageChanged(existing, config.IPTags) {
+					return pip, false, newTerminalError(errors.New("only FirstPartyUsage IP tags can change on a managed Public IP without a prefix when enableIPTagMutationForExistingPublicIP is enabled"))
+				}
+				properties.IPTags = ipTagsFromMap(config.IPTags)
+				changed = true
+			}
+		}
+		if config.DNSLabel != nil {
+			dns := armnetwork.PublicIPAddressDNSSettings{}
+			if properties.DNSSettings != nil {
+				dns = *properties.DNSSettings
+			}
+			if !strings.EqualFold(derefString(dns.DomainNameLabel), *config.DNSLabel) {
+				properties.DNSSettings = nil
+				if *config.DNSLabel != "" {
+					dns.DomainNameLabel = to.Ptr(*config.DNSLabel)
+					properties.DNSSettings = &dns
+				}
+				changed = true
+			}
+		}
+	}
+	pip.Tags = maps.Clone(current.Tags)
+	for key, value := range tags {
+		for existing := range pip.Tags {
+			if strings.EqualFold(existing, key) {
+				key = existing
+				break
+			}
+		}
+		if old := pip.Tags[key]; old == nil || *old != *value {
+			pip.Tags[key] = value
+			changed = true
+		}
+	}
+	return pip, changed, nil
+}
+
+func onlyFirstPartyUsageChanged(current, desired map[string]string) bool {
+	for key, value := range current {
+		if !strings.EqualFold(key, "FirstPartyUsage") {
+			if v, ok := desired[key]; !ok || v != value {
+				return false
+			}
+		}
+	}
+	for key := range desired {
+		if _, ok := current[key]; !ok && !strings.EqualFold(key, "FirstPartyUsage") {
+			return false
+		}
+	}
+	return true
+}
+
+func ipTagMap(ipTags []*armnetwork.IPTag) map[string]string {
+	tags := map[string]string{}
+	for _, tag := range ipTags {
+		if tag != nil {
+			tags[derefString(tag.IPTagType)] = derefString(tag.Tag)
+		}
+	}
+	return tags
 }
 
 func (s *ServiceUpdater) createOutboundService(serviceName string, config *OutboundConfig, correlationID string, triggeringPodNS string, triggeringPodName string) {
@@ -842,7 +1033,12 @@ func (s *ServiceUpdater) deleteInboundService(serviceName string, correlationID 
 	// Step 4: Withdraw the owned Public IP's address before conditionally deleting that version.
 	// A failed withdrawal keeps the Public IP so the retry can still read its address.
 	_, pipName, _ := buildInboundResourceNames(serviceName)
-	pip, err := s.diffTracker.getOwnedPublicIP(ctx, pipName)
+	namespace, name, _ := s.diffTracker.serviceLookupInfo(serviceName)
+	owner := ""
+	if namespace != "" && name != "" {
+		owner = namespace + "/" + name
+	}
+	pip, err := s.diffTracker.getOwnedPublicIP(ctx, pipName, owner)
 	if err != nil {
 		httpStatus, errCode := extractAzureErrorInfo(err)
 		s.logger.V(4).Info("Could not get Public IP for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "publicIP", pipName, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
