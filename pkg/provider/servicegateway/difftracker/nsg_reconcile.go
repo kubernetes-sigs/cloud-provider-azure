@@ -593,25 +593,13 @@ func (dt *DiffTracker) recoverNICLocationOwners(ctx context.Context, nodes map[s
 	}
 }
 
-func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.LoadBalancer, publicIP string, policies []nsgService, published sets.Set[string]) (*InboundConfig, error) {
-	resourcePrefix := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network",
-		dt.config.networkResourceSubscriptionID(), dt.config.ResourceGroup)
-	lbID := resourcePrefix + "/loadBalancers/" + uid
-	if lb == nil || !strings.EqualFold(ptr.Deref(lb.ID, ""), lbID) || lb.Properties == nil ||
-		!strings.EqualFold(string(ptr.Deref(lb.Properties.ProvisioningState, "")), string(armnetwork.ProvisioningStateSucceeded)) {
-		return nil, fmt.Errorf("serving LB %q has no matching settled baseline", uid)
+func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.LoadBalancer, binding *publicIPBinding, policies []nsgService, published sets.Set[string]) (*InboundConfig, error) {
+	id, err := inboundFrontend(uid, lb, dt.config, nil)
+	if err != nil || binding == nil || !strings.EqualFold(binding.id, id.String()) {
+		return nil, fmt.Errorf("serving LB %q has no confirmed public frontend", uid)
 	}
-	p := lb.Properties
-	if lb.SKU == nil || !strings.EqualFold(string(ptr.Deref(lb.SKU.Name, "")), consts.LoadBalancerARMSKUService) ||
-		p.Scope != nil && *p.Scope != armnetwork.LoadBalancerScopePublic || len(p.FrontendIPConfigurations) != 1 {
-		return nil, fmt.Errorf("serving LB %q is not a single-frontend public Service load balancer", uid)
-	}
-	frontend := p.FrontendIPConfigurations[0]
-	if frontend == nil || frontend.Properties == nil || frontend.Properties.PublicIPAddress == nil ||
-		!strings.EqualFold(ptr.Deref(frontend.Properties.PublicIPAddress.ID, ""), resourcePrefix+"/publicIPAddresses/"+PublicIPName(uid)) {
-		return nil, fmt.Errorf("serving LB %q has no matching public IP", uid)
-	}
-	address, err := netip.ParseAddr(publicIP)
+	lbID, p := *lb.ID, lb.Properties
+	address, err := netip.ParseAddr(binding.address)
 	if err != nil {
 		return nil, fmt.Errorf("serving LB %q has no allocated public IP: %w", uid, err)
 	}
@@ -622,6 +610,12 @@ func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.Lo
 		}
 	}
 	config := &InboundConfig{IPFamilies: []string{string(v1.IPv4Protocol)}}
+	if !binding.managed(uid, dt.config) {
+		config.PIPName = id.Name
+		if !isClusterResourceGroup(id, dt.config) {
+			config.PIPResourceGroup = id.ResourceGroupName
+		}
+	}
 	if address.Unmap().Is6() {
 		config.IPFamilies[0] = string(v1.IPv6Protocol)
 	}
@@ -683,10 +677,10 @@ func (dt *DiffTracker) admitRegisteredService(name string, service *v1.Service) 
 	}
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
-	return inbound, dt.validatePrefixLocked(name, inbound)
+	return inbound, dt.validatePublicIPLocked(name, inbound)
 }
 
-func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Service, loadBalancers map[string]*armnetwork.LoadBalancer, pipNameToIP map[string]string, policies map[string][]nsgService) {
+func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Service, loadBalancers map[string]*armnetwork.LoadBalancer, policies map[string][]nsgService) {
 	var published map[string]sets.Set[string]
 	for uid, service := range services {
 		if service == nil || service.Spec.Type != v1.ServiceTypeLoadBalancer || service.DeletionTimestamp != nil || service.Spec.LoadBalancerClass != nil {
@@ -724,7 +718,7 @@ func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Se
 					dt.mu.Unlock()
 					continue
 				}
-				inbound, err = dt.recoverServingInboundConfig(uid, loadBalancers[uid], pipNameToIP[strings.ToLower(PublicIPName(uid))], policies[uid], published[uid])
+				inbound, err = dt.recoverServingInboundConfig(uid, loadBalancers[uid], dt.startupPublicIPs[uid], policies[uid], published[uid])
 				if err != nil {
 					dt.mu.Unlock()
 					dt.logger.Error(err, "Could not recover the existing serving configuration", "serviceUID", uid)
@@ -735,8 +729,8 @@ func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Se
 				// Observed serving state is not permission to apply the rejected desired spec.
 				op := &ServiceOperationState{
 					ServiceName: uid, Config: config, State: StateCreated, LastAppliedConfig: &config,
-					allocatedPrefixID: dt.startupPIPPrefixes[uid],
-					CreatedAt:         time.Now(), CorrelationID: uuid.NewString(),
+					publicIP:  dt.startupPublicIPs[uid],
+					CreatedAt: time.Now(), CorrelationID: uuid.NewString(),
 				}
 				for _, policy := range policies[uid] {
 					if !slices.ContainsFunc(policy.addresses, func(ip netip.Addr) bool { return published[uid].Has(ip.String()) }) {

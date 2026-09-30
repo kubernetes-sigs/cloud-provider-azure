@@ -133,6 +133,11 @@ type InboundConfig struct {
 	// DNSLabel is the azure-dns-label-name annotation; nil when absent, "" removes the label.
 	DNSLabel    *string
 	PIPPrefixID string
+	// PIPName and LoadBalancerIP select an existing Public IP, never a name to create.
+	PIPName        string
+	LoadBalancerIP string
+	// PIPResourceGroup is where PIPName or LoadBalancerIP is looked up; empty means the cluster resource group.
+	PIPResourceGroup string
 }
 
 // OutboundConfig contains NAT Gateway configuration for outbound services
@@ -152,9 +157,29 @@ func (c *InboundConfig) Equals(other *InboundConfig) bool {
 	if c == nil || other == nil {
 		return c == other
 	}
+	return c.samePublicIPSelector(other) && c.sameSettings(other)
+}
+
+func (c *InboundConfig) sameSettings(other *InboundConfig) bool {
 	return c.sameLoadBalancer(other) && maps.Equal(c.PIPTags, other.PIPTags) &&
 		(c.IPTags == nil) == (other.IPTags == nil) && maps.Equal(c.IPTags, other.IPTags) &&
 		strPtrEqual(c.DNSLabel, other.DNSLabel) && strings.EqualFold(c.PIPPrefixID, other.PIPPrefixID)
+}
+
+func (c *InboundConfig) selectsPublicIP() bool {
+	return c != nil && (c.PIPName != "" || c.LoadBalancerIP != "")
+}
+
+func (c *InboundConfig) samePublicIPSelector(other *InboundConfig) bool {
+	if c == nil || other == nil {
+		return !c.selectsPublicIP() && !other.selectsPublicIP()
+	}
+	return strings.EqualFold(c.PIPName, other.PIPName) && canonicalIP(c.LoadBalancerIP) == canonicalIP(other.LoadBalancerIP) &&
+		strings.EqualFold(c.PIPResourceGroup, other.PIPResourceGroup)
+}
+
+func (c *InboundConfig) requestsPublicIPChanges() bool {
+	return c != nil && (c.PIPTags != nil || c.DNSLabel != nil || c.IPTags != nil || c.PIPPrefixID != "")
 }
 
 // Port order matters because each frontend port is paired with the backend port at the same index.
@@ -372,8 +397,8 @@ type ServiceOperationState struct {
 	// LastAppliedConfig is the configuration last successfully applied to Azure.
 	// Used by UpdateService to short-circuit no-op updates.
 	LastAppliedConfig *ServiceConfig
-	// The allocation survives removal of the prefix annotation.
-	allocatedPrefixID string
+	// The observed allocation outlives edits to the Service's selectors and prefix.
+	publicIP *publicIPBinding
 	// NSGPrepared permits a protected LB update for the current accepted configuration.
 	NSGPrepared bool
 	// RetainedBackendPorts covers recovered and retired-attempt ports, not a confirmed LB configuration.
@@ -398,7 +423,7 @@ type ServiceOperationState struct {
 	// forever; a later UpdateService with a changed spec clears it.
 	CreationFailedTerminal bool
 
-	// CreationRejected marks rejected egress configuration or confirmed member absence.
+	// CreationRejected marks an external prerequisite that can be retried after startup.
 	// Backoff in StateNotStarted does not block initial sync; a dispatched retry still does.
 	CreationRejected bool
 
@@ -487,7 +512,7 @@ type DiffTracker struct {
 	// Guarded by mu.
 	startupNodeIPs map[string][]string
 	// Only used before the workers start, while the Service operations are seeded.
-	startupPIPPrefixes map[string]string
+	startupPublicIPs map[string]*publicIPBinding
 
 	// Engine state management
 	pendingServiceOps       map[string]*ServiceOperationState

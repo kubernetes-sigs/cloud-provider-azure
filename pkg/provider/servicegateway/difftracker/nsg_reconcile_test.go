@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient/mock_interfaceclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/securitygroupclient/mock_securitygroupclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachineclient/mock_virtualmachineclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -705,7 +706,7 @@ func TestNICPoliciesDeletesUnpublishedRules(t *testing.T) {
 					service.Spec.Ports[0].Port = 65535
 					dt, cloud, _ := newNSGTestTracker(t, service)
 					delete(dt.pendingServiceOps, "svc-lb")
-					dt.prepareNICPolicyInitialization(map[string]*v1.Service{"svc-lb": service}, nil, nil, nil)
+					dt.prepareNICPolicyInitialization(map[string]*v1.Service{"svc-lb": service}, nil, nil)
 					assert.Nil(t, dt.pendingServiceOps["svc-lb"].LastAppliedConfig)
 					addNSGTestBackend(dt, "svc-lb", family.location, family.backend, "")
 					mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
@@ -1902,12 +1903,12 @@ func TestNICPoliciesChecksRecoveredUnpublishedUnrestrictedPorts(t *testing.T) {
 			dt, _, _ := newNSGTestTracker(t, a, b)
 			addNSGTestBackend(dt, "a-lb", "10.0.0.1", "10.1.0.1", "")
 			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
-			_, listed, _, err := buildInboundServiceResources("b-lb", dt.pendingServiceOps["b-lb"].Config.InboundConfig, dt.config)
+			pip, listed, _, err := buildInboundServiceResources("b-lb", dt.pendingServiceOps["b-lb"].Config.InboundConfig, dt.config)
 			assert.NoError(t, err)
 			listed.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
 			if !tt.applied {
 				delete(dt.pendingServiceOps, "b-lb")
-				dt.prepareNICPolicyInitialization(map[string]*v1.Service{"b-lb": b}, map[string]*armnetwork.LoadBalancer{"b-lb": &listed}, nil, nil)
+				dt.prepareNICPolicyInitialization(map[string]*v1.Service{"b-lb": b}, map[string]*armnetwork.LoadBalancer{"b-lb": &listed}, nil)
 				assert.Nil(t, dt.pendingServiceOps["b-lb"].LastAppliedConfig)
 			}
 			addNSGTestBackend(dt, "b-lb", "10.0.0.1", "10.1.0.1", "")
@@ -1940,6 +1941,16 @@ func TestNICPoliciesChecksRecoveredUnpublishedUnrestrictedPorts(t *testing.T) {
 				return
 			}
 			assert.Positive(t, updater.failureCount)
+			if tt.state != armnetwork.ProvisioningStateSucceeded {
+				assert.Error(t, dt.ReconcileInboundService(b), "a failed or updating frontend is not a safe write baseline")
+				assert.Nil(t, dt.pendingServiceOps["b-lb"].LastAppliedConfig)
+				live.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			}
+			pip.Properties.IPAddress = ptr.To("203.0.113.1")
+			attachTestPublicIP(&pip, "b-lb", dt.config)
+			pips := mock_publicipaddressclient.NewMockInterface(gomock.NewController(t))
+			dt.networkClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetPublicIPAddressClient().Return(pips)
+			pips.EXPECT().Get(gomock.Any(), "network-rg", PublicIPName("b-lb"), nil).Return(&pip, nil)
 			assert.NoError(t, dt.ReconcileInboundService(b))
 			client.EXPECT().CreateOrUpdate(gomock.Any(), "network-rg", "b-lb", gomock.Any()).
 				DoAndReturn(func(_ context.Context, _, _ string, value armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
@@ -2637,6 +2648,7 @@ func TestNICPoliciesRecoversFailedLBFromObservedTarget(t *testing.T) {
 			op.InFlightConfig = &attempt
 			dt.OnServiceCreationComplete("svc-lb", false, errors.New("LB update failed"))
 			op.LastAppliedConfig, op.NSGPrepared = nil, false
+			op.publicIP = &publicIPBinding{id: managedPublicIPID(PublicIPName("svc-lb"), dt.config), address: "203.0.113.1"}
 			service.Spec.Ports[0].TargetPort = intstr.FromInt32(tt.port)
 			service.Annotations = nil
 			if tt.requested != "" {
@@ -2653,6 +2665,7 @@ func TestNICPoliciesRecoversFailedLBFromObservedTarget(t *testing.T) {
 			writes := cloud.groupWrites
 			puts := 0
 			if tt.want {
+				client.EXPECT().Get(gomock.Any(), "network-rg", "svc-lb", nil).Return(&live, nil).Times(1)
 				client.EXPECT().CreateOrUpdate(gomock.Any(), "network-rg", "svc-lb", gomock.Any()).
 					DoAndReturn(func(_ context.Context, _, _ string, lb armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
 						puts++

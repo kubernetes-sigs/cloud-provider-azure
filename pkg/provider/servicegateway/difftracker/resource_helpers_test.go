@@ -1037,8 +1037,7 @@ func TestExtractInboundConfigFromService_ExtractsIdleTimeout(t *testing.T) {
 // TestAdmitInboundService_RejectsUnimplementedSpecFields pins that Service spec fields the PodIP
 // data path does not implement are rejected rather than silently ignored. Accepting them makes the
 // Service report a configuration it is not running with: ClientIP affinity that is not honoured,
-// externalTrafficPolicy Local that behaves as Cluster, or a requested loadBalancerIP that is never
-// used.
+// or externalTrafficPolicy Local that behaves as Cluster.
 func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 	base := func() *v1.Service {
 		return &v1.Service{
@@ -1056,7 +1055,8 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 		reason string
 	}{
 		{"sessionAffinity ClientIP", func(s *v1.Service) { s.Spec.SessionAffinity = v1.ServiceAffinityClientIP }, "UnsupportedSessionAffinity"},
-		{"loadBalancerIP", func(s *v1.Service) { s.Spec.LoadBalancerIP = "203.0.113.10" }, "UnsupportedLoadBalancerIP"},
+		{"loadBalancerIP that is not an address", func(s *v1.Service) { s.Spec.LoadBalancerIP = "not-an-ip" }, "InvalidLoadBalancerIP"},
+		{"IPv6 loadBalancerIP on an IPv4 Service", func(s *v1.Service) { s.Spec.LoadBalancerIP = "2001:db8::1" }, "InvalidLoadBalancerIP"},
 		{"loadBalancerSourceRanges", func(s *v1.Service) { s.Spec.LoadBalancerSourceRanges = []string{"203.0.113.0/24"} }, "UnsupportedAccessRestriction"},
 		{"source ranges mixing allow-all with a restriction", func(s *v1.Service) {
 			s.Spec.LoadBalancerSourceRanges = []string{"::/0", "203.0.113.0/24"}
@@ -1091,15 +1091,45 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 		{"port without a load-balancing rule", func(s *v1.Service) {
 			s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule): "true"}
 		}, "UnsupportedAccessRestriction"},
-		{"IPv4 address annotation", func(s *v1.Service) {
-			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10"}
-		}, "UnsupportedPublicIPSelection"},
-		{"PIP name", func(s *v1.Service) {
+		{"IPv4 address annotation that is not an address", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113"}
+		}, "InvalidLoadBalancerIP"},
+		{"IPv4 address on an IPv6 Service", func(s *v1.Service) {
+			s.Spec.IPFamilies = []v1.IPFamily{v1.IPv6Protocol}
+			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[true]: "203.0.113.10"}
+		}, "InvalidLoadBalancerIP"},
+		{"PIP name and address", func(s *v1.Service) {
+			s.Spec.LoadBalancerIP = "203.0.113.10"
 			s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "my-pip"}
-		}, "UnsupportedPublicIPSelection"},
-		{"IPv6 PIP name", func(s *v1.Service) {
-			s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[true]: "my-pip-v6"}
-		}, "UnsupportedPublicIPSelection"},
+		}, "ConflictingPublicIPSettings"},
+		{"two different addresses", func(s *v1.Service) {
+			s.Spec.LoadBalancerIP = "203.0.113.10"
+			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.20"}
+		}, "ConflictingPublicIPSettings"},
+		{"address annotation for the wrong family", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[true]: "2001:db8::1"}
+		}, "ConflictingPublicIPSettings"},
+		{"IPv6 name on an IPv4 Service", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[true]: "v6"}
+		}, "ConflictingPublicIPSettings"},
+		{"name and prefix", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "mine", consts.ServiceAnnotationPIPPrefixIDDualStack[false]: testPrefixID}
+		}, "ConflictingPublicIPSettings"},
+		{"resource ID instead of name", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "rg/mine"}
+		}, "InvalidPublicIPName"},
+		{"invalid group", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerResourceGroup: "bad/group", consts.ServiceAnnotationPIPNameDualStack[false]: "mine"}
+		}, "ConflictingPublicIPSettings"},
+		{"group without a selector", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerResourceGroup: "other-rg"}
+		}, "ConflictingPublicIPSettings"},
+		{"address and PIP prefix", func(s *v1.Service) {
+			s.Annotations = map[string]string{
+				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10",
+				consts.ServiceAnnotationPIPPrefixIDDualStack[false]:    testPrefixID,
+			}
+		}, "ConflictingPublicIPSettings"},
 		{"malformed PIP prefix", func(s *v1.Service) {
 			s.Annotations = map[string]string{consts.ServiceAnnotationPIPPrefixIDDualStack[false]: "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/p"}
 		}, "InvalidPublicIPPrefix"},
@@ -1162,6 +1192,60 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 		assert.NoError(t, err)
 		if assert.NotNil(t, config) {
 			assert.Equal(t, testPrefixID, config.PIPPrefixID)
+		}
+	})
+
+	t.Run("Public IP selection is read for the Service's family", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                     string
+			ipv6                     bool
+			loadBalancerIP           string
+			annotations              map[string]string
+			wantName, wantIP, wantRG string
+		}{
+			{name: "name with resource group", annotations: map[string]string{
+				consts.ServiceAnnotationPIPNameDualStack[false]:   " my-pip ",
+				consts.ServiceAnnotationLoadBalancerResourceGroup: "other-rg",
+			}, wantName: "my-pip", wantRG: "other-rg"},
+			{name: "IPv6 name preferred", ipv6: true, annotations: map[string]string{
+				consts.ServiceAnnotationPIPNameDualStack[false]: "my-pip",
+				consts.ServiceAnnotationPIPNameDualStack[true]:  "my-pip-v6",
+			}, wantName: "my-pip-v6"},
+			{name: "IPv6 falls back to the plain name", ipv6: true, annotations: map[string]string{
+				consts.ServiceAnnotationPIPNameDualStack[false]: "my-pip",
+			}, wantName: "my-pip"},
+			{name: "IPv4 address annotation", annotations: map[string]string{
+				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10",
+				consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "2001:db8::1",
+			}, wantIP: "203.0.113.10"},
+			{name: "IPv6 address annotation", ipv6: true, annotations: map[string]string{
+				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10",
+				consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "2001:db8::1",
+			}, wantIP: "2001:db8::1"},
+			{name: "spec.loadBalancerIP", loadBalancerIP: "203.0.113.10", wantIP: "203.0.113.10"},
+			{name: "address with resource group", annotations: map[string]string{
+				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10",
+				consts.ServiceAnnotationLoadBalancerResourceGroup:      "other-rg",
+			}, wantIP: "203.0.113.10", wantRG: "other-rg"},
+			{name: "equivalent IPv6 address in both fields", ipv6: true, loadBalancerIP: "2001:db8::10", annotations: map[string]string{
+				consts.ServiceAnnotationLoadBalancerIPDualStack[true]: " 2001:DB8:0:0::10 ",
+			}, wantIP: "2001:db8::10"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				svc := base()
+				if tc.ipv6 {
+					svc.Spec.IPFamilies = []v1.IPFamily{v1.IPv6Protocol}
+				}
+				svc.Spec.LoadBalancerIP = tc.loadBalancerIP
+				svc.Annotations = tc.annotations
+				config, err := AdmitInboundService(svc)
+				assert.NoError(t, err)
+				if assert.NotNil(t, config) {
+					assert.Equal(t, tc.wantName, config.PIPName)
+					assert.Equal(t, tc.wantIP, config.LoadBalancerIP)
+					assert.Equal(t, tc.wantRG, config.PIPResourceGroup)
+				}
+			})
 		}
 	})
 

@@ -1125,6 +1125,7 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 			factory.EXPECT().GetPublicIPAddressClient().Return(client).AnyTimes()
 			factory.EXPECT().GetLoadBalancerClient().Return(lb).AnyTimes()
 			factory.EXPECT().GetServiceGatewayClient().Return(sgw).AnyTimes()
+			lb.EXPECT().Get(gomock.Any(), "rg", serviceName, nil).Return(nil, notFoundError())
 			lb.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(nil)
 			sgw.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
 			dt := deletionTestDiffTracker(kube, factory)

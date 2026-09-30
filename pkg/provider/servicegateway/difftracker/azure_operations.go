@@ -187,6 +187,33 @@ func (dt *DiffTracker) getOwnedPublicIP(ctx context.Context, pipName, owner stri
 	return pip, nil
 }
 
+// A nil ID means a confirmed 404, not an incomplete or unsettled LB response.
+func (dt *DiffTracker) readInboundFrontend(ctx context.Context, name string, repair *publicIPBinding) (*arm.ResourceID, *string, error) {
+	lb, err := dt.networkClientFactory.GetLoadBalancerClient().Get(ctx, dt.config.ResourceGroup, name, nil)
+	if err != nil {
+		if found, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr == nil && !found {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("reading load balancer %q: %w", name, err)
+	}
+	id, err := inboundFrontend(name, lb, dt.config, repair)
+	if err != nil {
+		return nil, nil, err
+	}
+	return id, lb.Etag, nil
+}
+
+func (dt *DiffTracker) readInboundPublicIP(ctx context.Context, name, owner string, id *arm.ResourceID, attached bool) (*publicIPBinding, error) {
+	pip, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, id.ResourceGroupName, id.Name, nil)
+	if err != nil {
+		if found, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr == nil && !found {
+			return nil, &InboundConfigValidationError{Reason: "PublicIPNotFound", Message: fmt.Sprintf("Public IP %q does not exist", id.String())}
+		}
+		return nil, fmt.Errorf("reading Public IP %q: %w", id.String(), err)
+	}
+	return observedPublicIP(name, owner, id, pip, dt.config, attached)
+}
+
 // createOrUpdateLB creates or updates a load balancer
 func (dt *DiffTracker) createOrUpdateLB(ctx context.Context, lb armnetwork.LoadBalancer) error {
 	lbName := ptr.Deref(lb.Name, "")

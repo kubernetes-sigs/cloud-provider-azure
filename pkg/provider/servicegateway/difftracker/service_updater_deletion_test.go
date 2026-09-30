@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient/mock_servicegatewayclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
 )
 
@@ -65,6 +66,7 @@ func publicIPTestFactory(ctrl *gomock.Controller) (*mock_azclient.MockClientFact
 	f.EXPECT().GetLoadBalancerClient().Return(lb).AnyTimes()
 	f.EXPECT().GetPublicIPAddressClient().Return(pip).AnyTimes()
 	sgw.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	lb.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).Return(nil, notFoundError()).AnyTimes()
 	lb.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 	lb.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	return f, pip
@@ -167,6 +169,70 @@ func TestServiceUpdaterDeleteInboundService_FinalizerFailureRetries(t *testing.T
 	}
 	_, stillTracked := dt.pendingServiceOps[inboundServiceName("uid-1")]
 	assert.True(t, stillTracked, "service must remain tracked for retry when finalizer removal fails")
+}
+
+func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
+	const address = "20.0.0.7"
+	for _, scenario := range []string{"recorded", "restarted", "withdrawal failure", "unreadable LB", "replacement Service"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+			m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+			svc := deletionTestService()
+			name := ServiceName(svc)
+			svc.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "rejected-choice"}
+			svc.Spec.Type = v1.ServiceTypeClusterIP
+			svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: address}, {IP: "2001:db8::1"}, {Hostname: "keep"}}
+			if scenario == "replacement Service" {
+				svc.UID = "uid-2"
+			}
+			kube := fake.NewSimpleClientset(svc)
+			dt := deletionTestDiffTracker(kube, m.factory)
+			dt.config.ClusterName = "cluster"
+			op := dt.pendingServiceOps[name]
+			op.Config.Namespace, op.Config.Name = svc.Namespace, svc.Name
+			id := publicIPAddressID("sub", "other", "mine")
+			switch scenario {
+			case "restarted":
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(servingLB(t, name, id, dt.config), nil)
+				pip := userPIP("mine", address)
+				pip.ID = ptr.To(id)
+				pip.Tags = map[string]*string{consts.ServiceTagKey: ptr.To("default/svc"), consts.ClusterNameKey: ptr.To("cluster")}
+				attachTestPublicIP(pip, name, dt.config)
+				m.pip.EXPECT().Get(gomock.Any(), "other", "mine", nil).Return(pip, nil)
+			case "unreadable LB":
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, errors.New("temporarily unavailable"))
+			default:
+				op.publicIP = &publicIPBinding{id: id, address: address}
+			}
+			if scenario == "withdrawal failure" {
+				kube.PrependReactor("update", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("apiserver unavailable")
+				})
+			}
+			retry := scenario == "withdrawal failure" || scenario == "unreadable LB"
+			if !retry {
+				lbs.EXPECT().Delete(gomock.Any(), "rg", name).Return(nil)
+				m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(2)
+			}
+			got := &outboundCompletion{}
+			outboundUpdater(dt, got).deleteInboundService(name, "corr")
+			called, success, err := got.result()
+			assert.True(t, called)
+			assert.Equal(t, !retry, success, "%v", err)
+			assert.Equal(t, retry, err != nil)
+			after, err := kube.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			if retry || scenario == "replacement Service" {
+				assert.Equal(t, svc.Status.LoadBalancer, after.Status.LoadBalancer)
+				assert.True(t, hasServiceGatewayFinalizer(after))
+			} else {
+				assert.Equal(t, svc.Status.LoadBalancer.Ingress[1:], after.Status.LoadBalancer.Ingress)
+				assert.False(t, hasServiceGatewayFinalizer(after))
+			}
+		})
+	}
 }
 
 // TestServiceUpdaterDeleteInboundService_Succeeds verifies the happy path: Azure cleanup

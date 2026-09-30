@@ -752,7 +752,7 @@ func TestBuildNRPState_FailsOnPublicIPListError(t *testing.T) {
 	mockNAT.EXPECT().List(gomock.Any(), "rg").Return(nil, nil)
 	mockPIP.EXPECT().List(gomock.Any(), "rg").Return(nil, errors.New("transient ARM list failure"))
 
-	_, _, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
+	_, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
 	assert.Error(t, err, "a Public IP List failure must fail init so recovery is retried, not silently skipped")
 }
 
@@ -898,7 +898,7 @@ func TestBuildNRPState_RecordsUnmanagedNATGateways(t *testing.T) {
 	mockNAT.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.NatGateway{{Name: ptr.To("byo-nat"), Properties: &armnetwork.NatGatewayPropertiesFormat{}}}, nil)
 	mockPIP.EXPECT().List(gomock.Any(), "rg").Return(nil, nil)
 
-	nrp, _, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
+	nrp, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
 	if assert.NoError(t, err) && assert.NotNil(t, nrp.UnmanagedNATGateways) {
 		assert.ElementsMatch(t, []string{"default-natgw", "dflt", "byo-nat"}, nrp.UnmanagedNATGateways.UnsortedList())
 		assert.Empty(t, nrp.OutboundNATGatewayIDs["byo-natgw"], "nothing names the NAT Gateway of an interrupted unlink")

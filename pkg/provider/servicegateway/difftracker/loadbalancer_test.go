@@ -187,11 +187,11 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 			reason: "UnsupportedAccessRestriction",
 		},
 		{
-			name: "public IP name",
+			name: "invalid load balancer IP",
 			mutate: func(svc *v1.Service) {
-				svc.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "my-pip"}
+				svc.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "not-an-ip"}
 			},
-			reason: "UnsupportedPublicIPSelection",
+			reason: "InvalidLoadBalancerIP",
 		},
 		{
 			name: "reserved public IP tag",

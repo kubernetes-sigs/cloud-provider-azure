@@ -53,6 +53,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/securitygroupclient/mock_securitygroupclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient/mock_servicegatewayclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	providerconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/servicegateway/difftracker"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -760,9 +761,33 @@ func TestRuntimeStart_DrainsOnlyNodesDeletedDuringInitialization(t *testing.T) {
 			}
 			return nil
 		}).AnyTimes()
-	mockLB.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	const networkID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network"
+	lbID := networkID + "/loadBalancers/" + serviceName
+	pipName := difftracker.PublicIPName(serviceName)
+	pipID := networkID + "/publicIPAddresses/" + pipName
+	mockLB.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.LoadBalancer{{
+		Name: ptr.To(serviceName), ID: ptr.To(lbID),
+		SKU: &armnetwork.LoadBalancerSKU{Name: ptr.To(armnetwork.LoadBalancerSKUName(consts.LoadBalancerARMSKUService))},
+		Properties: &armnetwork.LoadBalancerPropertiesFormat{
+			ProvisioningState: ptr.To(armnetwork.ProvisioningStateSucceeded),
+			FrontendIPConfigurations: []*armnetwork.FrontendIPConfiguration{{
+				Name:       ptr.To("frontend"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{PublicIPAddress: &armnetwork.PublicIPAddress{ID: ptr.To(pipID)}},
+			}},
+		},
+	}}, nil)
 	mockNAT.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
-	mockPIP.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	mockPIP.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{{
+		Name: ptr.To(pipName), ID: ptr.To(pipID), Location: ptr.To("eastus"),
+		SKU:  &armnetwork.PublicIPAddressSKU{Name: ptr.To(armnetwork.PublicIPAddressSKUNameStandardV2)},
+		Tags: map[string]*string{consts.ServiceGatewayManagedTagKey: ptr.To(consts.ServiceGatewayManagedTagValue)},
+		Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+			ProvisioningState: ptr.To(armnetwork.ProvisioningStateSucceeded),
+			IPAddress:         ptr.To("203.0.113.1"), PublicIPAddressVersion: ptr.To(armnetwork.IPVersionIPv4),
+			PublicIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
+			IPConfiguration:          &armnetwork.IPConfiguration{ID: ptr.To(lbID + "/frontendIPConfigurations/frontend")},
+		},
+	}}, nil)
 	registered := func() map[string]string {
 		mu.Lock()
 		defer mu.Unlock()

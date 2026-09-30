@@ -93,10 +93,20 @@ Service policy retirement uses the existing `DeleteService` path and startup
 recovery, not a separate Service informer handler.
 No additional feature flag controls source filtering; an absent annotation adds
 no SGW restriction. Initial work is queued before the existing workers start.
-Generic startup Service reconciliation and ownership/admission diagnostics retain
-their baseline implementations. A feature extension seeds registered inbound
-Services through ordinary `AddService`, fills operation metadata, and reuses the
-already fetched LB models as retained port observations. While LastAppliedConfig is
+Before accepting ports or sources, SGW checks the Service's Public IP selector
+against the binding on its operation. A different IP, resource group or prefix
+rejects the whole edit; endpoint changes still use the accepted configuration.
+An explicit name or address requires an existing IP. Only the generated,
+CCM-marked default is managed; a referenced IP is never tagged or deleted.
+Startup matches each settled frontend to its Public IP by full network-subscription
+ARM ID. It reuses the listed resources and reads out-of-group IPs by ID. Status
+and NIC policy recovery use the same observation. A detached default can preserve
+its prefix but cannot establish ingress. Rejected updates recover serving ports
+and prior policy from the LB, published addresses and observed NIC rules, not
+from the rejected Service spec.
+
+Startup seeds registered inbound Services through ordinary `AddService` and
+reuses the fetched LB models as retained port observations. While LastAppliedConfig is
 unknown, a context-bound live LB read in `Succeeded` provisioning state supplies
 the actual baseline once per Service per pass; unfinished responses, historical
 rules or attempted ports do not replace that read.

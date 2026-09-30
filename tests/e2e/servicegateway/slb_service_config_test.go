@@ -482,6 +482,235 @@ var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() 
 		utils.Logf("✓ Public IP %s was allocated from prefix %s and kept when the annotation changed", ip, allocated)
 	})
 
+	createService := func(name string, annotations map[string]string) string {
+		service := &v1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name, Annotations: annotations},
+			Spec: v1.ServiceSpec{
+				Type:     v1.ServiceTypeLoadBalancer,
+				Selector: map[string]string{"app": name},
+				Ports:    []v1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt(8080), Protocol: v1.ProtocolTCP}},
+			},
+		}
+		created, err := cs.CoreV1().Services(ns.Name).Create(context.TODO(), service, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		return string(created.UID)
+	}
+
+	updateAnnotations := func(name string, mutate func(map[string]string)) {
+		Eventually(func() error {
+			svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if svc.Annotations == nil {
+				svc.Annotations = map[string]string{}
+			}
+			mutate(svc.Annotations)
+			_, err = cs.CoreV1().Services(ns.Name).Update(context.TODO(), svc, metav1.UpdateOptions{})
+			return err
+		}, 30*time.Second, 2*time.Second).Should(Succeed())
+	}
+
+	// expectServiceOnPublicIP waits until the Service's load balancer uses the Public IP and the Service
+	// status reports its address, and returns that address.
+	expectServiceOnPublicIP := func(name, serviceUID, publicIPName string) string {
+		var address string
+		Eventually(func() error {
+			if err := serviceUsesPublicIPErr(serviceUID, publicIPID(publicIPName)); err != nil {
+				return err
+			}
+			pip, err := getAzurePublicIP(publicIPName)
+			if err != nil {
+				return err
+			}
+			svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(pip.ID, publicIPID(publicIPName)) || len(pip.Tags) != 0 {
+				return fmt.Errorf("unexpected Public IP identity or tags: %s, %v", pip.ID, pip.Tags)
+			}
+			if len(svc.Status.LoadBalancer.Ingress) != 1 || svc.Status.LoadBalancer.Ingress[0].IP != pip.IPAddress {
+				return fmt.Errorf("service %s ingress %+v, want %s", name, svc.Status.LoadBalancer.Ingress, pip.IPAddress)
+			}
+			address = pip.IPAddress
+			return nil
+		}, 4*time.Minute, 10*time.Second).Should(Succeed())
+		return address
+	}
+
+	expectTraffic := func(serviceUID, address, podName string, port int) {
+		Eventually(func() (int, error) { return countRegisteredEndpoints(inboundServiceName(serviceUID)) }, 4*time.Minute, 10*time.Second).Should(Equal(1))
+		Expect(verifyAllPodsReachable(address, port, []string{podName}, 4*time.Minute)).To(Succeed())
+	}
+
+	expectUserPublicIPUntouched := func(publicIPName string) {
+		Eventually(func() error {
+			pip, err := getAzurePublicIP(publicIPName)
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(pip.ID, publicIPID(publicIPName)) || len(pip.Tags) != 0 {
+				return fmt.Errorf("unexpected Public IP identity or tags after deletion: %s, %v", pip.ID, pip.Tags)
+			}
+			if pip.IPConfiguration != nil {
+				return fmt.Errorf("the user's Public IP %s is still used by %s", publicIPName, pip.IPConfiguration.ID)
+			}
+			return nil
+		}, 3*time.Minute, 10*time.Second).Should(Succeed())
+	}
+
+	It("should wait for a named Public IP and retain it across equivalent address and port changes", func() {
+		const name = "byo-user"
+		pipName := "sgwe2e-user-" + rand.String(6)
+		_, err := cs.CoreV1().Pods(ns.Name).Create(context.TODO(), makeNetexecPod(name+"-pod", map[string]string{"app": name}, 8080), metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
+
+		By("Waiting for a missing named Public IP without creating a fallback")
+		uid := createService(name, map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: pipName})
+		expectServiceEvent(uid, "PublicIPNotFound")
+		Expect(azurePublicIPNamedAbsentErr(pipName)).To(Succeed())
+		Expect(serviceDeletedErr(uid)).To(Succeed())
+		svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(svc.Status.LoadBalancer.Ingress).To(BeEmpty())
+
+		By("Supplying the Public IP without editing the Service")
+		id, address := createUserPublicIP(pipName, "StandardV2")
+		Expect(expectServiceOnPublicIP(name, uid, pipName)).To(Equal(address))
+		Expect(azurePublicIPAbsentErr(uid)).To(Succeed())
+		expectTraffic(uid, address, name+"-pod", 80)
+
+		By("Selecting the same address and changing the port")
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			delete(svc.Annotations, consts.ServiceAnnotationPIPNameDualStack[false])
+			svc.Annotations[consts.ServiceAnnotationLoadBalancerIPDualStack[false]] = address
+			svc.Spec.Ports[0].Port = 81
+			_, err = cs.CoreV1().Services(ns.Name).Update(context.TODO(), svc, metav1.UpdateOptions{})
+			return err
+		})).To(Succeed())
+		Eventually(func() error {
+			if err := serviceUsesPublicIPErr(uid, id); err != nil {
+				return err
+			}
+			output, err := runAz("network", "lb", "show", "--resource-group", resourceGroupName, "--name", inboundServiceName(uid), "--output", "json")
+			if err != nil {
+				return err
+			}
+			var lb AzureLoadBalancer
+			if err := json.Unmarshal(output, &lb); err != nil {
+				return err
+			}
+			if len(lb.LoadBalancingRules) != 1 || lb.LoadBalancingRules[0].Name != "rule-tcp-81" {
+				return fmt.Errorf("load balancer rules %+v, want only rule-tcp-81", lb.LoadBalancingRules)
+			}
+			return nil
+		}, 4*time.Minute, 10*time.Second).Should(Succeed())
+		Expect(expectServiceOnPublicIP(name, uid, pipName)).To(Equal(address))
+		expectTraffic(uid, address, name+"-pod", 81)
+
+		By("Deleting the Service without deleting its Public IP")
+		Expect(cs.CoreV1().Services(ns.Name).Delete(context.TODO(), name, metav1.DeleteOptions{})).To(Succeed())
+		eventuallyServiceDeleted(uid, 3*time.Minute)
+		expectUserPublicIPUntouched(pipName)
+	})
+
+	It("should keep a service's Public IP when its choice changes", func() {
+		const serviceName = "byo-keep"
+		userPIPName := "sgwe2e-user-" + rand.String(6)
+		otherName := "sgwe2e-other-" + rand.String(6)
+		_, userIP := createUserPublicIP(userPIPName, "StandardV2")
+		DeferCleanup(func() {
+			_, _ = runAz("network", "public-ip", "delete", "--resource-group", resourceGroupName, "--name", otherName)
+		})
+
+		_, err := cs.CoreV1().Pods(ns.Name).Create(context.TODO(), makeNetexecPod(serviceName+"-pod", map[string]string{"app": serviceName}, 8080), metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
+
+		By("Creating a service that chooses the user's Public IP by address")
+		serviceUID := createService(serviceName, map[string]string{"service.beta.kubernetes.io/azure-load-balancer-ipv4": userIP})
+		Expect(expectServiceOnPublicIP(serviceName, serviceUID, userPIPName)).To(Equal(userIP))
+
+		By("Probing traffic to the user's Public IP as the baseline")
+		expectTraffic(serviceUID, userIP, serviceName+"-pod", 80)
+
+		expectKept := func() {
+			expectServiceEvent(serviceUID, "ServiceGatewayConfigurationRejected")
+			Consistently(func() error {
+				if err := serviceUsesPublicIPErr(serviceUID, publicIPID(userPIPName)); err != nil {
+					return err
+				}
+				return azurePublicIPNamedAbsentErr(otherName)
+			}, 30*time.Second, defaultPollInterval).Should(Succeed(), "the load balancer keeps its Public IP and no other Public IP is created")
+			svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), serviceName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(svc.Status.LoadBalancer.Ingress).To(HaveLen(1))
+			Expect(svc.Status.LoadBalancer.Ingress[0].IP).To(Equal(userIP))
+			expectTraffic(serviceUID, userIP, serviceName+"-pod", 80)
+		}
+
+		By("Choosing a Public IP by a name that does not exist")
+		updateAnnotations(serviceName, func(a map[string]string) {
+			delete(a, "service.beta.kubernetes.io/azure-load-balancer-ipv4")
+			a["service.beta.kubernetes.io/azure-pip-name"] = otherName
+		})
+		expectKept()
+
+		By("Deleting the service")
+		Expect(cs.CoreV1().Services(ns.Name).Delete(context.TODO(), serviceName, metav1.DeleteOptions{})).To(Succeed())
+		eventuallyServiceDeleted(serviceUID, 3*time.Minute)
+
+		By("Verifying the user's Public IP is kept and free")
+		expectUserPublicIPUntouched(userPIPName)
+
+		utils.Logf("✓ The service kept Public IP %s when its choice changed", userIP)
+	})
+
+	It("should reject a user's Public IP it cannot use without changing it", func() {
+		standardPIPName := "sgwe2e-standard-" + rand.String(6)
+		userPIPName := "sgwe2e-user-" + rand.String(6)
+		createUserPublicIP(standardPIPName, "Standard")
+		createUserPublicIP(userPIPName, "StandardV2")
+
+		By("Creating a service on a Standard Public IP and one that would tag the user's Public IP")
+		standardUID := createService("byo-standard", map[string]string{"service.beta.kubernetes.io/azure-pip-name": standardPIPName})
+		taggedUID := createService("byo-tagged", map[string]string{
+			"service.beta.kubernetes.io/azure-pip-name": userPIPName,
+			"service.beta.kubernetes.io/azure-pip-tags": "sgw-e2e=first",
+		})
+
+		By("Verifying both services are rejected")
+		expectServiceEvent(standardUID, "ServiceGatewayConfigurationRejected")
+		expectServiceEvent(taggedUID, "ServiceGatewayConfigurationRejected")
+
+		By("Verifying no load balancer was created and neither Public IP was changed")
+		Consistently(func() error {
+			for _, uid := range []string{standardUID, taggedUID} {
+				if err := serviceDeletedErr(uid); err != nil {
+					return err
+				}
+			}
+			for _, name := range []string{standardPIPName, userPIPName} {
+				pip, err := getAzurePublicIP(name)
+				if err != nil {
+					return err
+				}
+				if len(pip.Tags) != 0 || pip.IPConfiguration != nil {
+					return fmt.Errorf("public IP %s was changed: tags %v, used by %+v", name, pip.Tags, pip.IPConfiguration)
+				}
+			}
+			return nil
+		}, 45*time.Second, defaultPollInterval).Should(Succeed())
+
+		utils.Logf("✓ Unusable user Public IPs were rejected and left unchanged")
+	})
+
 	It("should let two services that select the same pods each register those pods", func() {
 		const (
 			numPods     = 3

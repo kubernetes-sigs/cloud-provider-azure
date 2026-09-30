@@ -18,6 +18,7 @@ package difftracker
 
 import (
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strings"
@@ -171,8 +172,7 @@ func inboundFrontendID(serviceName string, config Config) string {
 }
 
 func managedPublicIPID(name string, config Config) string {
-	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
-		config.networkResourceSubscriptionID(), config.ResourceGroup, name)
+	return publicIPAddressID(config.networkResourceSubscriptionID(), config.ResourceGroup, name)
 }
 
 // The managed marker is required independently. Tags must not contradict a known owner.
@@ -366,10 +366,7 @@ func buildInboundServiceResources(serviceName string, config *InboundConfig, dtC
 				{
 					Name: to.Ptr("frontend"),
 					Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-						PublicIPAddress: &armnetwork.PublicIPAddress{
-							ID: to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
-								dtConfig.networkResourceSubscriptionID(), dtConfig.ResourceGroup, pipName)),
-						},
+						PublicIPAddress: &armnetwork.PublicIPAddress{ID: pip.ID},
 					},
 				},
 			},
@@ -600,6 +597,9 @@ func ExtractInboundConfigFromService(service *v1.Service) *InboundConfig {
 		config.DNSLabel = to.Ptr(strings.TrimSpace(label))
 	}
 	config.PIPPrefixID = publicIPPrefixID(service)
+	config.PIPName = selectedPublicIPName(service)
+	config.LoadBalancerIP = selectedLoadBalancerIP(service)
+	config.PIPResourceGroup = strings.TrimSpace(service.Annotations[consts.ServiceAnnotationLoadBalancerResourceGroup])
 	return config
 }
 
@@ -662,12 +662,39 @@ func parsePublicIPTags(annotations map[string]string, annotation string) (map[st
 // publicIPPrefixID returns the prefix annotation for the Service's family, the way the Azure provider
 // picks it: an IPv6 Service prefers the -ipv6 annotation and falls back to the plain one.
 func publicIPPrefixID(service *v1.Service) string {
-	if len(service.Spec.IPFamilies) > 0 && service.Spec.IPFamilies[0] == v1.IPv6Protocol {
+	if isIPv6Service(service) {
 		if id := strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[true]]); id != "" {
 			return id
 		}
 	}
 	return strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]])
+}
+
+func isIPv6Service(service *v1.Service) bool {
+	return len(service.Spec.IPFamilies) > 0 && service.Spec.IPFamilies[0] == v1.IPv6Protocol
+}
+
+// selectedPublicIPName returns the Public IP name annotation for the Service's family, picked like the prefix.
+func selectedPublicIPName(service *v1.Service) string {
+	if isIPv6Service(service) {
+		if name := strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPNameDualStack[true]]); name != "" {
+			return name
+		}
+	}
+	return strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]])
+}
+
+// selectedLoadBalancerIP returns the address annotation of the Service's family, else spec.loadBalancerIP,
+// in the canonical form Azure reports addresses in. An unparsable value is kept for validation to reject.
+func selectedLoadBalancerIP(service *v1.Service) string {
+	ip := strings.TrimSpace(service.Annotations[consts.ServiceAnnotationLoadBalancerIPDualStack[isIPv6Service(service)]])
+	if ip == "" {
+		ip = strings.TrimSpace(service.Spec.LoadBalancerIP)
+	}
+	if parsed := net.ParseIP(ip); parsed != nil {
+		return parsed.String()
+	}
+	return ip
 }
 
 func ipTagsFromMap(tags map[string]string) []*armnetwork.IPTag {
@@ -680,13 +707,6 @@ func ipTagsFromMap(tags map[string]string) []*armnetwork.IPTag {
 	}
 	slices.SortFunc(ipTags, func(a, b *armnetwork.IPTag) int { return strings.Compare(*a.IPTagType, *b.IPTagType) })
 	return ipTags
-}
-
-var publicIPSelectionAnnotations = []string{
-	consts.ServiceAnnotationLoadBalancerIPDualStack[false],
-	consts.ServiceAnnotationLoadBalancerIPDualStack[true],
-	consts.ServiceAnnotationPIPNameDualStack[false],
-	consts.ServiceAnnotationPIPNameDualStack[true],
 }
 
 // sourceRestriction returns the setting that stops some sources from reaching the Service, judged the
@@ -729,13 +749,30 @@ func allowsAllSources(ranges []string, ipv6 bool) bool {
 	return allowsAll
 }
 
-func publicIPSelection(service *v1.Service) (string, bool) {
-	for _, annotation := range publicIPSelectionAnnotations {
-		if strings.TrimSpace(service.Annotations[annotation]) != "" {
-			return annotation, true
+var publicIPNameRE = regexp.MustCompile(fmt.Sprintf(`^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,%d}[a-zA-Z0-9_])?$`, publicIPNameMaxLength-2))
+
+func validatePublicIPAnnotations(service *v1.Service, config *InboundConfig) error {
+	ipv6 := isIPv6Service(service)
+	address := consts.ServiceAnnotationLoadBalancerIPDualStack[ipv6]
+	if raw := strings.TrimSpace(service.Spec.LoadBalancerIP); raw != "" && strings.TrimSpace(service.Annotations[address]) != "" {
+		if ip := net.ParseIP(raw); ip == nil || ip.String() != config.LoadBalancerIP {
+			return &InboundConfigValidationError{
+				Reason: "ConflictingPublicIPSettings", Message: fmt.Sprintf("spec.loadBalancerIP and %q must select the same address", address),
+			}
 		}
 	}
-	return "", false
+	// An opposite-family selector alone must not silently allocate a default address.
+	for _, keys := range []map[bool]string{consts.ServiceAnnotationLoadBalancerIPDualStack, consts.ServiceAnnotationPIPNameDualStack, consts.ServiceAnnotationPIPPrefixIDDualStack} {
+		if ipv6 && keys[true] != address {
+			continue // The plain name and prefix are also the IPv6 fallback.
+		}
+		if strings.TrimSpace(service.Annotations[keys[!ipv6]]) != "" && strings.TrimSpace(service.Annotations[keys[ipv6]]) == "" {
+			return &InboundConfigValidationError{
+				Reason: "ConflictingPublicIPSettings", Message: fmt.Sprintf("%q does not apply to this Service; use %q instead", keys[!ipv6], keys[ipv6]),
+			}
+		}
+	}
+	return nil
 }
 
 // Supported bounds for the idle-timeout annotation. Azure Load Balancer accepts 4-30 minutes, and
@@ -776,12 +813,6 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 			Message: fmt.Sprintf("%s is not supported when ServiceGateway is enabled; use %q for source filtering and expose only the required Service ports", setting, consts.ServiceAnnotationAllowedIPRanges),
 		}
 	}
-	if annotation, ok := publicIPSelection(service); ok {
-		return nil, &InboundConfigValidationError{
-			Reason:  "UnsupportedPublicIPSelection",
-			Message: fmt.Sprintf("the %q annotation is not supported when ServiceGateway is enabled; a new Public IP is always allocated", annotation),
-		}
-	}
 
 	// Reject spec fields the PodIP data path does not implement. Accepting them silently is the
 	// dangerous option: sessionAffinity would report ClientIP while traffic is balanced per
@@ -796,12 +827,6 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 		return nil, &InboundConfigValidationError{
 			Reason:  "UnsupportedSessionAffinity",
 			Message: "sessionAffinity: ClientIP is not implemented when ServiceGateway is enabled; the Service would be balanced as sessionAffinity: None",
-		}
-	}
-	if service.Spec.LoadBalancerIP != "" {
-		return nil, &InboundConfigValidationError{
-			Reason:  "UnsupportedLoadBalancerIP",
-			Message: "spec.loadBalancerIP is not implemented when ServiceGateway is enabled; a new Public IP is always allocated",
 		}
 	}
 
@@ -819,6 +844,9 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 		return nil, &InboundConfigValidationError{Reason: "InvalidIPTags", Message: err.Error()}
 	}
 	if err := ValidateInboundConfig(inboundConfig); err != nil {
+		return nil, err
+	}
+	if err := validatePublicIPAnnotations(service, inboundConfig); err != nil {
 		return nil, err
 	}
 	return inboundConfig, nil
@@ -863,6 +891,37 @@ func ValidateInboundConfig(config *InboundConfig) error {
 		return &InboundConfigValidationError{
 			Reason:  "UnsupportedDualStack",
 			Message: fmt.Sprintf("dual-stack Services are not supported when ServiceGateway is enabled (ipFamilies=%v); use a single-stack Service", config.IPFamilies),
+		}
+	}
+
+	if config.PIPName != "" && !publicIPNameRE.MatchString(config.PIPName) {
+		return &InboundConfigValidationError{Reason: "InvalidPublicIPName", Message: fmt.Sprintf("%q is not a valid Public IP name", config.PIPName)}
+	}
+	if config.PIPResourceGroup != "" && (!config.selectsPublicIP() || !byoResourceGroupNameRE.MatchString(config.PIPResourceGroup)) {
+		return &InboundConfigValidationError{
+			Reason: "ConflictingPublicIPSettings", Message: fmt.Sprintf("%q requires a valid resource group and a Public IP name or address", consts.ServiceAnnotationLoadBalancerResourceGroup),
+		}
+	}
+	if config.PIPPrefixID != "" && config.selectsPublicIP() {
+		return &InboundConfigValidationError{Reason: "ConflictingPublicIPSettings", Message: "a Public IP selected by name or address cannot also be allocated from a prefix"}
+	}
+	if config.LoadBalancerIP != "" {
+		ipv6 := len(config.IPFamilies) == 1 && strings.EqualFold(config.IPFamilies[0], string(v1.IPv6Protocol))
+		if ip := net.ParseIP(config.LoadBalancerIP); ip == nil || (ip.To4() == nil) != ipv6 {
+			family := "IPv4"
+			if ipv6 {
+				family = "IPv6"
+			}
+			return &InboundConfigValidationError{
+				Reason:  "InvalidLoadBalancerIP",
+				Message: fmt.Sprintf("%q is not an %s address; the requested load balancer IP must be the address of an existing %s Public IP", config.LoadBalancerIP, family, family),
+			}
+		}
+		if config.PIPName != "" {
+			return &InboundConfigValidationError{
+				Reason:  "ConflictingPublicIPSettings",
+				Message: fmt.Sprintf("a Public IP name (%q) and a load balancer IP (%q) are both set; choose the Public IP by one of them", config.PIPName, config.LoadBalancerIP),
+			}
 		}
 	}
 
@@ -914,6 +973,125 @@ func ValidateInboundConfig(config *InboundConfig) error {
 	}
 
 	return nil
+}
+
+func publicIPAddressID(subscriptionID, resourceGroup, name string) string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s", subscriptionID, resourceGroup, name)
+}
+
+// A binding is observed Azure state, not a copy of the user's desired selector.
+type publicIPBinding struct {
+	id, address, prefixID string
+}
+
+func (b *publicIPBinding) managed(serviceName string, cfg Config) bool {
+	return strings.EqualFold(b.id, managedPublicIPID(PublicIPName(serviceName), cfg))
+}
+
+func (b *publicIPBinding) validate(serviceName string, c *InboundConfig, cfg Config) error {
+	managed := b.managed(serviceName, cfg)
+	match := managed
+	if c.selectsPublicIP() {
+		group := c.PIPResourceGroup
+		if group == "" {
+			group = cfg.ResourceGroup
+		}
+		if c.PIPName != "" {
+			match = strings.EqualFold(b.id, publicIPAddressID(cfg.networkResourceSubscriptionID(), group, c.PIPName))
+		} else {
+			id, err := arm.ParseResourceID(b.id)
+			match = err == nil && strings.EqualFold(id.SubscriptionID, cfg.networkResourceSubscriptionID()) &&
+				strings.EqualFold(id.ResourceGroupName, group) && c.LoadBalancerIP == b.address
+		}
+	}
+	if !match {
+		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
+			Message: fmt.Sprintf("cannot change the serving Public IP %q; restore the selector or recreate the Service", b.id)}
+	}
+	if !managed && c.requestsPublicIPChanges() {
+		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
+			Message: "a referenced Public IP is read-only; remove the Public IP tags, IP tags, DNS label and prefix settings"}
+	}
+	if c != nil && c.PIPPrefixID != "" && !strings.EqualFold(c.PIPPrefixID, b.prefixID) {
+		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
+			Message: "cannot change the Public IP prefix of an existing Service; revert the annotation or recreate the Service"}
+	}
+	if c != nil && b.address != "" && !matchesIPFamily(c, b.address) {
+		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
+			Message: "the serving Public IP does not match the Service IP family"}
+	}
+	return nil
+}
+
+func matchesIPFamily(c *InboundConfig, address string) bool {
+	ip := net.ParseIP(address)
+	ipv6 := len(c.IPFamilies) == 1 && strings.EqualFold(c.IPFamilies[0], string(v1.IPv6Protocol))
+	return ip != nil && (ip.To4() == nil) == ipv6
+}
+
+// Reject partial or ambiguous LB reads. Only a 404 establishes that a new frontend can be created.
+func inboundFrontend(serviceName string, lb *armnetwork.LoadBalancer, cfg Config, repair *publicIPBinding) (*arm.ResourceID, error) {
+	expected := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/loadBalancers/%s",
+		cfg.networkResourceSubscriptionID(), cfg.ResourceGroup, serviceName)
+	if lb == nil || !strings.EqualFold(derefString(lb.ID), expected) || lb.Properties == nil ||
+		lb.Properties.ProvisioningState == nil ||
+		lb.SKU == nil || lb.SKU.Name == nil || !strings.EqualFold(string(*lb.SKU.Name), consts.LoadBalancerARMSKUService) ||
+		lb.Properties.Scope != nil && *lb.Properties.Scope != armnetwork.LoadBalancerScopePublic ||
+		len(lb.Properties.FrontendIPConfigurations) != 1 {
+		return nil, fmt.Errorf("load balancer %q has no settled single public frontend", serviceName)
+	}
+	f := lb.Properties.FrontendIPConfigurations[0]
+	if f == nil || !strings.EqualFold(derefString(f.Name), "frontend") || f.Properties == nil ||
+		f.Properties.PublicIPAddress == nil || f.Properties.Subnet != nil || f.Properties.PrivateIPAddress != nil {
+		return nil, fmt.Errorf("load balancer %q has no matching public frontend", serviceName)
+	}
+	raw := derefString(f.Properties.PublicIPAddress.ID)
+	// The NIC policy handshake permits retrying a failed write to the same proven target.
+	if state := *lb.Properties.ProvisioningState; state != armnetwork.ProvisioningStateSucceeded &&
+		(state != armnetwork.ProvisioningStateFailed || repair == nil || !strings.EqualFold(repair.id, raw)) {
+		return nil, fmt.Errorf("load balancer %q has an unconfirmed frontend in state %q", serviceName, state)
+	}
+	id, err := arm.ParseResourceID(raw)
+	if err != nil || !byoResourceGroupNameRE.MatchString(id.ResourceGroupName) || !publicIPNameRE.MatchString(id.Name) ||
+		!strings.EqualFold(raw, publicIPAddressID(cfg.networkResourceSubscriptionID(), id.ResourceGroupName, id.Name)) {
+		return nil, fmt.Errorf("load balancer %q has an invalid Public IP ID %q", serviceName, raw)
+	}
+	return id, nil
+}
+
+func observedPublicIP(serviceName, owner string, id *arm.ResourceID, pip *armnetwork.PublicIPAddress, cfg Config, attached bool) (*publicIPBinding, error) {
+	if pip == nil || !strings.EqualFold(derefString(pip.ID), id.String()) || !strings.EqualFold(derefString(pip.Name), id.Name) ||
+		pip.Properties == nil || pip.Properties.ProvisioningState == nil || *pip.Properties.ProvisioningState != armnetwork.ProvisioningStateSucceeded {
+		return nil, fmt.Errorf("public IP %q has no matching settled resource", id.String())
+	}
+	p := pip.Properties
+	b := &publicIPBinding{id: id.String(), address: canonicalIP(derefString(p.IPAddress))}
+	if p.PublicIPPrefix != nil {
+		b.prefixID = derefString(p.PublicIPPrefix.ID)
+	}
+	if p.NatGateway != nil || p.IPConfiguration != nil && !strings.EqualFold(derefString(p.IPConfiguration.ID), inboundFrontendID(serviceName, cfg)) {
+		return nil, &InboundConfigValidationError{Reason: "SharedPublicIPNotSupported",
+			Message: fmt.Sprintf("Public IP %q is already attached to another resource", b.id)}
+	}
+	if attached != (p.IPConfiguration != nil) {
+		return nil, fmt.Errorf("public IP %q attachment disagrees with the load balancer", b.id)
+	}
+	if !matchesInboundOwner(pip.Tags, owner, cfg.ClusterName) || b.managed(serviceName, cfg) != ownsPublicIP(pip) {
+		return nil, &InboundConfigValidationError{Reason: "SharedPublicIPNotSupported",
+			Message: fmt.Sprintf("Public IP %q does not have compatible ownership", b.id)}
+	}
+	addr := net.ParseIP(b.address)
+	if addr == nil || p.PublicIPAddressVersion == nil || *p.PublicIPAddressVersion != armnetwork.IPVersionIPv4 && *p.PublicIPAddressVersion != armnetwork.IPVersionIPv6 ||
+		(addr.To4() == nil) != (*p.PublicIPAddressVersion == armnetwork.IPVersionIPv6) {
+		return nil, fmt.Errorf("public IP %q has no valid allocation", b.id)
+	}
+	if pip.SKU == nil || pip.SKU.Name == nil || *pip.SKU.Name != armnetwork.PublicIPAddressSKUNameStandardV2 ||
+		p.PublicIPAllocationMethod == nil || *p.PublicIPAllocationMethod != armnetwork.IPAllocationMethodStatic ||
+		!strings.EqualFold(strings.ReplaceAll(derefString(pip.Location), " ", ""), strings.ReplaceAll(cfg.Location, " ", "")) {
+		return nil, &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
+			Message: fmt.Sprintf("Public IP %q must be a static StandardV2 address in %q", b.id, cfg.Location)}
+	}
+	return b, nil
 }
 
 // buildInboundResourceNames returns the resource names for an inbound service

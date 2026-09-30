@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -260,6 +261,7 @@ func TestServiceUpdaterProcessBatchFlow(t *testing.T) {
 
 	m := newOutboundMocks(ctrl)
 	mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
+	mockLB.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, notFoundError()).AnyTimes()
 	m.factory.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
 	m.expectNoDisassociation()
 	m.pip.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).Return(nil, notFoundError()).AnyTimes()
@@ -402,6 +404,7 @@ func TestCreateInboundService_StatusUpdateFailureRetriesInsteadOfFalseSuccess(t 
 	f := mock_azclient.NewMockClientFactory(ctrl)
 	mockPIP := mock_publicipaddressclient.NewMockInterface(ctrl)
 	mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
+	mockLB.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, notFoundError()).AnyTimes()
 	mockSGW := mock_servicegatewayclient.NewMockInterface(ctrl)
 	f.EXPECT().GetPublicIPAddressClient().Return(mockPIP).AnyTimes()
 	f.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
@@ -485,6 +488,7 @@ func TestCreateInboundService_PopulatesIngressOnSuccess(t *testing.T) {
 	f := mock_azclient.NewMockClientFactory(ctrl)
 	mockPIP := mock_publicipaddressclient.NewMockInterface(ctrl)
 	mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
+	mockLB.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, notFoundError()).AnyTimes()
 	mockSGW := mock_servicegatewayclient.NewMockInterface(ctrl)
 	f.EXPECT().GetPublicIPAddressClient().Return(mockPIP).AnyTimes()
 	f.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
@@ -551,6 +555,9 @@ func TestCreateInboundService_UnownedPublicIPRetriesAfterRemoval(t *testing.T) {
 	factory := mock_azclient.NewMockClientFactory(ctrl)
 	pipClient := mock_publicipaddressclient.NewMockInterface(ctrl)
 	factory.EXPECT().GetPublicIPAddressClient().Return(pipClient).AnyTimes()
+	lbClient := mock_loadbalancerclient.NewMockInterface(ctrl)
+	factory.EXPECT().GetLoadBalancerClient().Return(lbClient).AnyTimes()
+	lbClient.EXPECT().Get(gomock.Any(), "rg", serviceName, nil).Return(nil, notFoundError()).Times(2)
 	existing := &armnetwork.PublicIPAddress{
 		Name: ptr.To(pipName), Etag: ptr.To(`W/"external"`),
 		Tags: map[string]*string{"team": ptr.To("customer")},
@@ -604,9 +611,7 @@ func TestCreateInboundService_UnownedPublicIPRetriesAfterRemoval(t *testing.T) {
 			pip.Properties.IPAddress = ptr.To("192.0.2.10")
 			return &pip, nil
 		}).Times(1)
-	lbClient := mock_loadbalancerclient.NewMockInterface(ctrl)
 	sgwClient := mock_servicegatewayclient.NewMockInterface(ctrl)
-	factory.EXPECT().GetLoadBalancerClient().Return(lbClient).AnyTimes()
 	factory.EXPECT().GetServiceGatewayClient().Return(sgwClient).AnyTimes()
 	lbClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).Return(nil, nil).Times(1)
 	sgwClient.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(1)
@@ -726,6 +731,7 @@ func TestServiceUpdaterCreateInboundService_ChecksPublicIPPrefix(t *testing.T) {
 		mockPrefix := mock_publicipprefixclient.NewMockInterface(ctrl)
 		mockPIP := mock_publicipaddressclient.NewMockInterface(ctrl)
 		mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
+		mockLB.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, notFoundError()).AnyTimes()
 		mockSGW := mock_servicegatewayclient.NewMockInterface(ctrl)
 		f.EXPECT().GetPublicIPPrefixClient().Return(mockPrefix).AnyTimes()
 		f.EXPECT().GetPublicIPAddressClient().Return(mockPIP).AnyTimes()
@@ -985,7 +991,8 @@ func TestServiceUpdaterUpdateInboundService_ReconcilesPublicIP(t *testing.T) {
 			wantSuccess := !tc.terminal && !tc.retry
 			if tc.wantLB {
 				lb := mock_loadbalancerclient.NewMockInterface(ctrl)
-				m.factory.EXPECT().GetLoadBalancerClient().Return(lb)
+				m.factory.EXPECT().GetLoadBalancerClient().Return(lb).Times(2)
+				expectCurrentLB(t, lb, serviceName)
 				lb.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).Return(nil, nil)
 			}
 			dt := newTestDiffTracker()
@@ -1010,6 +1017,646 @@ func TestServiceUpdaterUpdateInboundService_ReconcilesPublicIP(t *testing.T) {
 			assert.Equal(t, before, p, "a failed or successful request must not mutate the observed IP")
 		})
 	}
+}
+
+func servingLB(t *testing.T, name, pipID string, cfg Config) *armnetwork.LoadBalancer {
+	t.Helper()
+	_, lb, _, err := buildInboundServiceResources(name, makeInboundConfig(80), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb.Etag = ptr.To("lb-version")
+	lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+	lb.Properties.FrontendIPConfigurations[0].Properties.PublicIPAddress.ID = ptr.To(pipID)
+	return &lb
+}
+
+func expectCurrentLB(t *testing.T, lb *mock_loadbalancerclient.MockInterface, name string) {
+	t.Helper()
+	current := servingLB(t, name, managedPublicIPID(PublicIPName(name), testConfig()), testConfig())
+	lb.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(current, nil)
+}
+
+func attachTestPublicIP(pip *armnetwork.PublicIPAddress, name string, cfg Config) {
+	pip.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+	pip.Properties.IPConfiguration = &armnetwork.IPConfiguration{ID: ptr.To(inboundFrontendID(name, cfg))}
+}
+
+type publicIPWorld struct {
+	pips           map[string]*armnetwork.PublicIPAddress
+	currentLB      *armnetwork.LoadBalancer
+	skipAttachment bool
+	created        []string
+	deleted        []string
+	lbPuts         int
+	lists          int
+	events         []string
+	ingress        string
+	lbGetErr       error
+	lbPutErr       error
+	patchErr       error
+	listErr        error
+	// ops records ServiceGateway registrations ("attach"/"detach") and load balancer writes ("lb").
+	ops []string
+	// tracked reports whether the run left the load balancer tracked as live in NRP.
+	tracked bool
+}
+
+func pipKey(resourceGroup, name string) string { return strings.ToLower(resourceGroup + "/" + name) }
+
+func newPublicIPWorld(pips map[string]*armnetwork.PublicIPAddress) *publicIPWorld {
+	w := &publicIPWorld{pips: map[string]*armnetwork.PublicIPAddress{}}
+	for key, pip := range pips {
+		w.pips[strings.ToLower(key)] = pip
+	}
+	return w
+}
+
+func userPIP(name, address string) *armnetwork.PublicIPAddress {
+	return &armnetwork.PublicIPAddress{
+		Name:     ptr.To(name),
+		ID:       ptr.To(publicIPAddressID("sub", "rg", name)),
+		Location: ptr.To("eastus"),
+		SKU:      &armnetwork.PublicIPAddressSKU{Name: ptr.To(armnetwork.PublicIPAddressSKUNameStandardV2)},
+		Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+			IPAddress:                ptr.To(address),
+			PublicIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
+			PublicIPAddressVersion:   ptr.To(armnetwork.IPVersionIPv4),
+			ProvisioningState:        ptr.To(armnetwork.ProvisioningStateSucceeded),
+		},
+	}
+}
+
+// run creates, or when update is set updates, the inbound Service with config against the world.
+func (w *publicIPWorld) run(t *testing.T, rawUID string, update bool, config *InboundConfig) (bool, *v1.Service, error) {
+	t.Helper()
+	uid := inboundServiceName(rawUID)
+	ctrl := gomock.NewController(t)
+	f := mock_azclient.NewMockClientFactory(ctrl)
+	pipClient := mock_publicipaddressclient.NewMockInterface(ctrl)
+	lbClient := mock_loadbalancerclient.NewMockInterface(ctrl)
+	sgwClient := mock_servicegatewayclient.NewMockInterface(ctrl)
+	f.EXPECT().GetPublicIPAddressClient().Return(pipClient).AnyTimes()
+	f.EXPECT().GetLoadBalancerClient().Return(lbClient).AnyTimes()
+	f.EXPECT().GetServiceGatewayClient().Return(sgwClient).AnyTimes()
+	pipClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, rg, name string, _ *string) (*armnetwork.PublicIPAddress, error) {
+			if pip, ok := w.pips[pipKey(rg, name)]; ok {
+				return nsgCopy(pip), nil
+			}
+			return nil, notFoundError()
+		}).AnyTimes()
+	pipClient.EXPECT().List(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, rg string) ([]*armnetwork.PublicIPAddress, error) {
+			w.lists++
+			if w.listErr != nil {
+				return nil, w.listErr
+			}
+			var pips []*armnetwork.PublicIPAddress
+			for key, pip := range w.pips {
+				if strings.HasPrefix(key, strings.ToLower(rg)+"/") {
+					pips = append(pips, pip)
+				}
+			}
+			return pips, nil
+		}).AnyTimes()
+	pipClient.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, rg, name string, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+			if derefString(pip.Properties.IPAddress) == "" {
+				pip.Properties.IPAddress = ptr.To("20.0.0.1")
+			}
+			w.pips[pipKey(rg, name)] = &pip
+			w.created = append(w.created, pipKey(rg, name))
+			return &pip, nil
+		}).AnyTimes()
+	pipClient.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, rg, name string) error {
+			delete(w.pips, pipKey(rg, name))
+			w.deleted = append(w.deleted, pipKey(rg, name))
+			return nil
+		}).AnyTimes()
+	lbClient.EXPECT().Get(gomock.Any(), "rg", uid, gomock.Any()).DoAndReturn(
+		func(context.Context, string, string, *string) (*armnetwork.LoadBalancer, error) {
+			if w.lbGetErr != nil {
+				return nil, w.lbGetErr
+			}
+			if w.currentLB == nil {
+				return nil, notFoundError()
+			}
+			return w.currentLB, nil
+		}).AnyTimes()
+	lbClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", uid, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _ string, lb armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
+			w.lbPuts++
+			w.ops = append(w.ops, "lb")
+			w.currentLB = &lb
+			lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			for _, pip := range w.pips {
+				if !w.skipAttachment && strings.EqualFold(derefString(pip.ID), w.frontend()) {
+					attachTestPublicIP(pip, uid, testConfig())
+				}
+			}
+			return &lb, w.lbPutErr
+		}).AnyTimes()
+	sgwClient.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _, _ string, req armnetwork.ServiceGatewayUpdateServicesRequest) error {
+			op := "attach"
+			if len(req.ServiceRequests) != 1 || req.ServiceRequests[0].Service == nil || derefString(req.ServiceRequests[0].Service.Name) != uid {
+				op = "other-service"
+			} else if props := req.ServiceRequests[0].Service.Properties; props == nil || len(props.LoadBalancerBackendPools) == 0 {
+				op = "detach"
+			} else if !strings.HasSuffix(derefString(props.LoadBalancerBackendPools[0].ID), "/loadBalancers/"+uid+"/backendAddressPools/"+uid) {
+				op = "attach-wrong-pool"
+			}
+			w.ops = append(w.ops, op)
+			return nil
+		}).AnyTimes()
+
+	svc := &v1.Service{ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns", UID: types.UID(rawUID)}, Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer}}
+	svc.Spec.Ports = []v1.ServicePort{{Port: 80, Protocol: v1.ProtocolTCP}}
+	svc.Annotations = map[string]string{
+		consts.ServiceAnnotationPIPNameDualStack[false]:        config.PIPName,
+		consts.ServiceAnnotationLoadBalancerIPDualStack[false]: config.LoadBalancerIP,
+		consts.ServiceAnnotationLoadBalancerResourceGroup:      config.PIPResourceGroup,
+	}
+	if w.ingress != "" {
+		svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: w.ingress}}
+	}
+	kube := fake.NewSimpleClientset(svc)
+	if w.patchErr != nil {
+		kube.PrependReactor("patch", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, w.patchErr
+		})
+	}
+	dt := newTestDiffTracker()
+	dt.config = testConfig()
+	dt.kubeClient = kube
+	dt.networkClientFactory = f
+	dt.config.ClusterName = "cluster"
+	desired := NewInboundServiceConfig(uid, config)
+	desired.Namespace, desired.Name = "ns", "svc"
+	dt.pendingServiceOps[uid] = &ServiceOperationState{ServiceName: uid, Config: desired, InFlightConfig: &desired, State: StateCreationInProgress}
+	if w.ingress != "" && w.currentLB != nil && w.frontend() != "" {
+		dt.pendingServiceOps[uid].publicIP = &publicIPBinding{id: w.frontend(), address: w.ingress}
+	}
+	recorder := record.NewFakeRecorder(20)
+	dt.SetEventRecorder(recorder)
+	got := &outboundCompletion{}
+	su := outboundUpdater(dt, got)
+	if update {
+		su.updateInboundService(uid, config, "corr")
+	} else {
+		su.createInboundService(uid, config, "corr")
+	}
+	close(recorder.Events)
+	for event := range recorder.Events {
+		w.events = append(w.events, event)
+	}
+	dt.mu.Lock()
+	w.tracked = dt.NRPResources.LoadBalancers.Has(uid)
+	dt.mu.Unlock()
+	current, _ := kube.CoreV1().Services("ns").Get(context.Background(), "svc", metav1.GetOptions{})
+	_, success, err := got.result()
+	return success, current, err
+}
+
+func (w *publicIPWorld) frontend() string {
+	return derefString(w.currentLB.Properties.FrontendIPConfigurations[0].Properties.PublicIPAddress.ID)
+}
+
+func (w *publicIPWorld) hasEvent(reason string) bool {
+	return slices.ContainsFunc(w.events, func(e string) bool { return strings.Contains(e, reason) })
+}
+
+func ingressIP(svc *v1.Service) string {
+	if svc == nil || len(svc.Status.LoadBalancer.Ingress) == 0 {
+		return ""
+	}
+	return svc.Status.LoadBalancer.Ingress[0].IP
+}
+
+func TestServiceUpdaterExistingPublicIP(t *testing.T) {
+	const raw, addr = "customer", "20.0.0.7"
+	name := inboundServiceName(raw)
+	config := func() *InboundConfig {
+		c := makeInboundConfig(80)
+		c.PIPName, c.PIPResourceGroup = "mine", "other"
+		return c
+	}
+	id := publicIPAddressID("sub", "other", "mine")
+	world := func() (*publicIPWorld, *armnetwork.PublicIPAddress) {
+		pip := userPIP("mine", addr)
+		pip.ID = ptr.To(id)
+		pip.Tags = map[string]*string{consts.ServiceTagKey: ptr.To("ns/svc"), consts.ClusterNameKey: ptr.To("cluster")}
+		return newPublicIPWorld(map[string]*armnetwork.PublicIPAddress{"other/mine": pip, "rg/mine": userPIP("mine", "20.0.0.8")}), pip
+	}
+	for _, byAddress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("by address=%t", byAddress), func(t *testing.T) {
+			w, pip := world()
+			c := config()
+			if byAddress {
+				c.PIPName, c.LoadBalancerIP = "", addr
+			}
+			delete(w.pips, "other/mine")
+			ok, svc, err := w.run(t, raw, false, c)
+			assert.False(t, ok)
+			assert.Error(t, err)
+			assert.False(t, isTerminalError(err))
+			assert.True(t, w.hasEvent("PublicIPNotFound"))
+			assert.Empty(t, ingressIP(svc))
+			assert.False(t, w.tracked)
+			assert.Empty(t, w.ops)
+			w.pips["other/mine"] = pip
+			ok, svc, err = w.run(t, raw, false, c)
+			assert.True(t, ok, "%v", err)
+			assert.Equal(t, addr, ingressIP(svc))
+			assert.Equal(t, []string{"lb", "attach"}, w.ops)
+			assert.True(t, w.tracked)
+			assert.Equal(t, id, w.frontend())
+			lists := w.lists
+			if byAddress {
+				assert.Equal(t, 2, lists)
+			} else {
+				assert.Zero(t, lists)
+			}
+			c.PIPName, c.LoadBalancerIP = "", addr
+			c.FrontendPorts[0].Port = 81
+			ok, _, err = w.run(t, raw, true, c)
+			assert.True(t, ok, "%v", err)
+			assert.Equal(t, lists, w.lists, "existing frontends need no address search")
+			assert.Equal(t, id, w.frontend())
+			assert.Equal(t, int32(81), *w.currentLB.Properties.LoadBalancingRules[0].Properties.FrontendPort)
+			assert.Empty(t, w.created)
+			assert.Empty(t, w.deleted)
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*publicIPWorld, *armnetwork.PublicIPAddress, *InboundConfig)
+	}{
+		{"unreadable LB", func(w *publicIPWorld, _ *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			w.lbGetErr = errors.New("unavailable")
+		}},
+		{"unsettled", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+		}},
+		{"incomplete", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) { p.Properties = nil }},
+		{"wrong subscription", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.ID = ptr.To(publicIPAddressID("wrong", "other", "mine"))
+		}},
+		{"wrong family", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.Properties.IPAddress = ptr.To("2001:db8::1")
+			p.Properties.PublicIPAddressVersion = ptr.To(armnetwork.IPVersionIPv6)
+		}},
+		{"Standard", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.SKU.Name = ptr.To(armnetwork.PublicIPAddressSKUNameStandard)
+		}},
+		{"wrong region", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) { p.Location = ptr.To("westus") }},
+		{"dynamic", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.Properties.PublicIPAllocationMethod = ptr.To(armnetwork.IPAllocationMethodDynamic)
+		}},
+		{"NAT IP", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.Properties.NatGateway = &armnetwork.NatGateway{}
+		}},
+		{"in use", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			attachTestPublicIP(p, "other-lb", testConfig())
+		}},
+		{"another Service", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.Tags[consts.ServiceTagKey] = ptr.To("ns/other")
+		}},
+		{"another managed IP", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			p.Tags = managedResourceTags()
+		}},
+		{"stale attachment after LB 404", func(_ *publicIPWorld, p *armnetwork.PublicIPAddress, _ *InboundConfig) {
+			attachTestPublicIP(p, name, testConfig())
+		}},
+		{"DNS clear", func(_ *publicIPWorld, _ *armnetwork.PublicIPAddress, c *InboundConfig) { c.DNSLabel = ptr.To("") }},
+		{"ambiguous address", func(w *publicIPWorld, p *armnetwork.PublicIPAddress, c *InboundConfig) {
+			c.PIPName, c.LoadBalancerIP = "", addr
+			other := nsgCopy(p)
+			other.Name, other.ID = ptr.To("second"), ptr.To(publicIPAddressID("sub", "other", "second"))
+			w.pips["other/second"] = other
+		}},
+		{"failed list", func(w *publicIPWorld, _ *armnetwork.PublicIPAddress, c *InboundConfig) {
+			c.PIPName, c.LoadBalancerIP, w.listErr = "", addr, errors.New("throttled")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, pip := world()
+			c := config()
+			tc.change(w, pip, c)
+			ok, svc, err := w.run(t, raw, false, c)
+			assert.Error(t, err)
+			assert.False(t, ok)
+			assert.Empty(t, ingressIP(svc))
+			assert.Empty(t, w.created)
+			assert.Empty(t, w.deleted)
+			assert.Empty(t, w.ops)
+			if tc.name == "in use" {
+				assert.True(t, w.hasEvent("SharedPublicIPNotSupported"))
+				assert.False(t, isTerminalError(err))
+			}
+			if tc.name == "Standard" {
+				assert.True(t, w.hasEvent("ServiceGatewayConfigurationRejected"))
+			}
+		})
+	}
+	for _, scenario := range []string{"changed group", "replaced IP", "missing selector", "multiple frontends", "wrong type", "wrong subscription", "empty ID", "unsettled LB"} {
+		t.Run(scenario, func(t *testing.T) {
+			for _, update := range []bool{false, true} {
+				w, pip := world()
+				attachTestPublicIP(pip, name, testConfig())
+				w.ingress = addr
+				w.currentLB = servingLB(t, name, id, testConfig())
+				lb := w.currentLB.Properties
+				c := config()
+				switch scenario {
+				case "changed group":
+					c.PIPName, c.LoadBalancerIP, c.PIPResourceGroup = "", addr, "rg"
+				case "replaced IP":
+					pip.Properties.IPAddress = ptr.To("20.0.0.99")
+				case "missing selector":
+					c.PIPName, c.PIPResourceGroup = "", ""
+				case "multiple frontends":
+					lb.FrontendIPConfigurations = append(lb.FrontendIPConfigurations, lb.FrontendIPConfigurations[0])
+				case "wrong type":
+					lb.FrontendIPConfigurations[0].Properties.PublicIPAddress.ID = ptr.To(strings.Replace(id, "publicIPAddresses", "virtualNetworks", 1))
+				case "wrong subscription":
+					lb.FrontendIPConfigurations[0].Properties.PublicIPAddress.ID = ptr.To(publicIPAddressID("other", "other", "mine"))
+				case "empty ID":
+					lb.FrontendIPConfigurations[0].Properties.PublicIPAddress.ID = nil
+				case "unsettled LB":
+					lb.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+				}
+				ok, svc, err := w.run(t, raw, update, c)
+				assert.False(t, ok)
+				assert.Error(t, err)
+				assert.Equal(t, addr, ingressIP(svc))
+				assert.Empty(t, w.ops)
+				assert.Empty(t, w.created)
+				assert.Empty(t, w.deleted)
+			}
+		})
+	}
+	for _, scenario := range []string{"lost LB response", "attachment unconfirmed", "status patch failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, _ := world()
+			switch scenario {
+			case "lost LB response":
+				w.lbPutErr = context.DeadlineExceeded
+			case "attachment unconfirmed":
+				w.skipAttachment = true
+			case "status patch failure":
+				w.patchErr = errors.New("apiserver unavailable")
+			}
+			ok, svc, err := w.run(t, raw, false, config())
+			assert.False(t, ok)
+			assert.Error(t, err)
+			assert.Empty(t, ingressIP(svc))
+			assert.Equal(t, 1, w.lbPuts)
+			assert.Equal(t, scenario == "status patch failure", w.tracked)
+			assert.Empty(t, w.deleted)
+			assert.Empty(t, w.created)
+			assert.Equal(t, id, w.frontend())
+		})
+	}
+}
+
+func TestServiceUpdaterDiscardsStalePublicIPRequest(t *testing.T) {
+	for _, scenario := range []string{"retyped", "another controller", "deleting", "different UID", "changed selector", "removed selector", "equivalent selector", "active"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc := newInboundService("claim")
+			name := ServiceName(svc)
+			svc.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "mine"}
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+			m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+			dt := newTestDiffTracker()
+			kube := fake.NewSimpleClientset(svc)
+			dt.config, dt.networkClientFactory, dt.kubeClient = testConfig(), m.factory, kube
+			pip := userPIP("mine", "20.0.0.7")
+			lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError())
+			m.pip.EXPECT().Get(gomock.Any(), "rg", "mine", nil).DoAndReturn(
+				func(ctx context.Context, _, _ string, _ *string) (*armnetwork.PublicIPAddress, error) {
+					current, err := kube.CoreV1().Services(svc.Namespace).Get(ctx, svc.Name, metav1.GetOptions{})
+					assert.NoError(t, err)
+					switch scenario {
+					case "retyped":
+						current.Spec.Type = v1.ServiceTypeClusterIP
+					case "another controller":
+						current.Spec.LoadBalancerClass = ptr.To("example.com/other")
+					case "deleting":
+						current.DeletionTimestamp = ptr.To(metav1.Now())
+					case "different UID":
+						current.UID = "replacement"
+					case "changed selector":
+						current.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "other"
+					case "removed selector":
+						current.Annotations = nil
+					case "equivalent selector":
+						current.Annotations = nil
+						current.Spec.LoadBalancerIP = *pip.Properties.IPAddress
+					}
+					_, err = kube.CoreV1().Services(svc.Namespace).Update(ctx, current, metav1.UpdateOptions{})
+					assert.NoError(t, err)
+					return pip, nil
+				})
+			puts := 0
+			lbs.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).DoAndReturn(
+				func(_ context.Context, _, _ string, lb armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
+					puts++
+					attachTestPublicIP(pip, name, dt.config)
+					return &lb, nil
+				}).MaxTimes(1)
+			m.pip.EXPECT().Get(gomock.Any(), "rg", "mine", nil).Return(pip, nil).MaxTimes(1)
+			m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).MaxTimes(1)
+			c := makeInboundConfig(80)
+			c.PIPName = "mine"
+			service := NewInboundServiceConfig(name, c)
+			service.Namespace, service.Name = svc.Namespace, svc.Name
+			dt.pendingServiceOps[name] = &ServiceOperationState{ServiceName: name, Config: service, State: StateCreationInProgress, InFlightConfig: &service}
+			got := &outboundCompletion{}
+			outboundUpdater(dt, got).createInboundService(name, c, "lookup")
+			_, success, err := got.result()
+			valid := scenario == "active" || scenario == "equivalent selector"
+			assert.Equal(t, valid, success, "%v", err)
+			assert.Equal(t, wantedCalls(valid), puts, "a stale Service must not claim the frontend")
+		})
+	}
+}
+
+func TestReconcileInboundServiceDiscardsStaleFrontendRead(t *testing.T) {
+	const name = "lookup-lb"
+	svc := newInboundService("lookup")
+	svc.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "mine", consts.ServiceAnnotationAllowedIPRanges: "40.0.0.0/8"}
+	ctrl := gomock.NewController(t)
+	m := newOutboundMocks(ctrl)
+	lb := mock_loadbalancerclient.NewMockInterface(ctrl)
+	m.factory.EXPECT().GetLoadBalancerClient().Return(lb)
+	dt := newTestDiffTracker()
+	dt.config, dt.networkClientFactory = testConfig(), m.factory
+	dt.NRPResources.LoadBalancers.Insert(name)
+	pip := userPIP("mine", "203.0.113.1")
+	attachTestPublicIP(pip, name, dt.config)
+	lb.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(servingLB(t, name, *pip.ID, dt.config), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	m.pip.EXPECT().Get(gomock.Any(), "rg", "mine", nil).DoAndReturn(
+		func(ctx context.Context, _, _ string, _ *string) (*armnetwork.PublicIPAddress, error) {
+			close(entered)
+			select {
+			case <-release:
+				return pip, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+	result := make(chan error, 1)
+	go func() { result <- dt.reconcileInboundService(ctx, svc) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("frontend lookup did not start")
+	}
+	if !dt.mu.TryLock() {
+		cancel()
+		t.Fatalf("frontend lookup held the tracker lock: %v", <-result)
+	}
+	dt.mu.Unlock()
+	dt.DeleteService(name, true, false)
+	close(release)
+	assert.ErrorContains(t, <-result, "changed during Public IP lookup")
+	op := dt.pendingServiceOps[name]
+	assert.Equal(t, StateDeletionInProgress, op.State)
+	assert.Nil(t, op.Config.InboundConfig)
+	assert.False(t, op.RecreateAfterDeletion)
+	assert.False(t, dt.mayHaveNICPolicies)
+}
+
+func TestServiceUpdaterFailedLBRepairRequiresSameFrontend(t *testing.T) {
+	const name = "repair-lb"
+	for _, scenario := range []string{"unprepared", "different frontend", "unknown binding", "updating", "confirmed repair"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+			m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = testConfig(), m.factory
+			inbound := makeInboundConfig(80)
+			service := NewInboundServiceConfig(name, inbound)
+			binding := &publicIPBinding{id: managedPublicIPID(PublicIPName(name), dt.config), address: "203.0.113.1"}
+			op := &ServiceOperationState{ServiceName: name, Config: service, InFlightConfig: &service, State: StateUpdateInProgress, NSGPrepared: true, publicIP: binding}
+			dt.pendingServiceOps[name] = op
+			current := servingLB(t, name, binding.id, dt.config)
+			current.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+			switch scenario {
+			case "unprepared":
+				op.NSGPrepared = false
+			case "different frontend":
+				current.Properties.FrontendIPConfigurations[0].Properties.PublicIPAddress.ID = ptr.To(publicIPAddressID("sub", "rg", "another"))
+			case "unknown binding":
+				op.publicIP = nil
+			case "updating":
+				current.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+			case "confirmed repair":
+				lbs.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).Return(current, nil)
+			}
+			lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(current, nil)
+			got := &outboundCompletion{}
+			outboundUpdater(dt, got).updateInboundService(name, inbound, "repair")
+			called, ok, err := got.result()
+			assert.True(t, called)
+			assert.Equal(t, scenario == "confirmed repair", ok, "%v", err)
+		})
+	}
+}
+
+func TestServiceUpdaterPublicIPClaimByNameAndAddress(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := newOutboundMocks(ctrl)
+	lb := mock_loadbalancerclient.NewMockInterface(ctrl)
+	m.factory.EXPECT().GetLoadBalancerClient().Return(lb).AnyTimes()
+	a, b := newInboundService("a"), newInboundService("b")
+	b.Name = "second"
+	a.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "SHARED"}
+	b.Spec.LoadBalancerIP = "20.0.0.7"
+	kube := fake.NewSimpleClientset(a, b)
+	dt := newTestDiffTracker()
+	dt.config, dt.networkClientFactory, dt.kubeClient = testConfig(), m.factory, kube
+	addr := "20.0.0.7"
+	pip := userPIP("shared", addr)
+	first, second := makeInboundConfig(80), makeInboundConfig(80)
+	first.PIPName, second.LoadBalancerIP = "SHARED", addr
+	for _, svc := range []*v1.Service{a, b} {
+		cfg := NewInboundServiceConfig(ServiceName(svc), first)
+		if svc == b {
+			cfg.InboundConfig = second
+		}
+		cfg.Namespace, cfg.Name = svc.Namespace, svc.Name
+		dt.pendingServiceOps[cfg.ServiceName] = &ServiceOperationState{ServiceName: cfg.ServiceName, Config: cfg, InFlightConfig: &cfg, State: StateCreationInProgress}
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	lb.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).Return(nil, notFoundError()).AnyTimes()
+	m.pip.EXPECT().List(gomock.Any(), "rg").DoAndReturn(func(context.Context, string) ([]*armnetwork.PublicIPAddress, error) {
+		return []*armnetwork.PublicIPAddress{nsgCopy(pip)}, nil
+	}).AnyTimes()
+	m.pip.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).DoAndReturn(func(context.Context, string, string, *string) (*armnetwork.PublicIPAddress, error) {
+		return nsgCopy(pip), nil
+	}).AnyTimes()
+	lb.EXPECT().CreateOrUpdate(gomock.Any(), "rg", gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _, name string, value armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
+			if name == ServiceName(a) {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			attachTestPublicIP(pip, name, dt.config)
+			return &value, nil
+		}).Times(2)
+	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(2)
+	done := make(chan error, 3)
+	s := newTestServiceUpdater(dt)
+	s.onComplete = func(_ string, _ bool, err error) { done <- err }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.ctx = ctx
+	go s.createInboundService(ServiceName(a), first, "first")
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first Service did not start attaching the Public IP")
+	}
+	s.createInboundService(ServiceName(b), second, "contended")
+	var warning *InboundConfigValidationError
+	if assert.ErrorAs(t, <-done, &warning) {
+		assert.Equal(t, "SharedPublicIPNotSupported", warning.Reason)
+	}
+	close(release)
+	assert.NoError(t, <-done)
+	get := func(svc *v1.Service) string {
+		got, err := kube.CoreV1().Services(svc.Namespace).Get(ctx, svc.Name, metav1.GetOptions{})
+		assert.NoError(t, err)
+		return ingressIP(got)
+	}
+	assert.Equal(t, addr, get(a))
+	assert.Empty(t, get(b))
+	s.createInboundService(ServiceName(b), second, "attached")
+	assert.ErrorAs(t, <-done, &warning)
+	assert.Empty(t, get(b))
+	pip.Properties.IPConfiguration = nil
+	s.createInboundService(ServiceName(b), second, "released")
+	assert.NoError(t, <-done)
+	assert.Equal(t, addr, get(b))
+	s.publicIPClaims.Range(func(key, _ any) bool {
+		t.Errorf("finished worker retained claim %v", key)
+		return true
+	})
 }
 
 // expectNoDisassociation makes Step 1 of deleteOutboundService a clean no-op: the ServiceGateway
@@ -1513,6 +2160,7 @@ func TestServiceUpdaterUpdateInboundService(t *testing.T) {
 		m := newOutboundMocks(ctrl)
 		mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
 		m.factory.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
+		expectCurrentLB(t, mockLB, serviceName)
 		mockLB.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).Return(nil, nil).Times(1)
 		// A port-only update must not touch the Public IP or re-register with the ServiceGateway.
 		m.pip.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
@@ -1536,6 +2184,7 @@ func TestServiceUpdaterUpdateInboundService(t *testing.T) {
 		m := newOutboundMocks(ctrl)
 		mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
 		m.factory.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
+		expectCurrentLB(t, mockLB, serviceName)
 		mockLB.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 			Return(nil, errors.New("boom")).AnyTimes()
 
@@ -1561,6 +2210,7 @@ func TestServiceUpdaterUpdateInboundService(t *testing.T) {
 		m.factory.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
 		// The build fails first, so the LoadBalancer must never be PUT with an unsupported spec.
 		mockLB.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+		mockLB.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, notFoundError()).AnyTimes()
 
 		dualStack := validConfig()
 		dualStack.IPFamilies = []string{"IPv4", "IPv6"}
@@ -1598,6 +2248,7 @@ func TestServiceUpdaterUpdateInboundService_PortRemovalDropsOnlyThatRule(t *test
 	m := newOutboundMocks(ctrl)
 	mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
 	m.factory.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
+	expectCurrentLB(t, mockLB, serviceName)
 
 	var puts []armnetwork.LoadBalancer
 	mockLB.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).
@@ -1945,6 +2596,7 @@ func TestCreateInboundService_StatusPatchFailureKeepsLoadBalancerLive(t *testing
 
 		m := newOutboundMocks(ctrl)
 		mockLB := mock_loadbalancerclient.NewMockInterface(ctrl)
+		mockLB.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, notFoundError()).AnyTimes()
 		m.factory.EXPECT().GetLoadBalancerClient().Return(mockLB).AnyTimes()
 
 		// PIP and LoadBalancer create succeed, and the ServiceGateway registration succeeds, so the
