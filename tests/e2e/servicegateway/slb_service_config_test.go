@@ -180,9 +180,7 @@ func checkNICNSGPolicies(uid, source string, addresses map[string][]string, port
 	return found, nil
 }
 
-// Edge cases around the inbound service shape: a service with many distinct ports, and several
-// services that select the same pods, including NIC source policies. These assert the
-// cloud-provider contract and are independent of the environment dataplane.
+// Inbound Service ports, shared backends, NIC source policies and Public IP configuration.
 var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() {
 	basename := "slb-service-config-test"
 

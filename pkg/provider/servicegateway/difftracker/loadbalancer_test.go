@@ -187,6 +187,23 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 			reason: "UnsupportedAccessRestriction",
 		},
 		{
+			name: "private link service",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: consts.TrueAnnotationValue}
+			},
+			reason: "UnsupportedPrivateLinkService",
+		},
+		{
+			name: "load balancer health probes",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{
+					consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol): "http",
+					consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath:                        "/healthz",
+				}
+			},
+			reason: "UnsupportedHealthProbe",
+		},
+		{
 			name: "invalid load balancer IP",
 			mutate: func(svc *v1.Service) {
 				svc.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "not-an-ip"}
@@ -223,6 +240,15 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 			case event := <-recorder.Events:
 				assert.Contains(t, event, v1.EventTypeWarning)
 				assert.Contains(t, event, tt.reason)
+				if tt.reason == "UnsupportedPrivateLinkService" {
+					assert.Contains(t, event, consts.ServiceAnnotationPLSCreation)
+				}
+				if tt.reason == "UnsupportedHealthProbe" {
+					assert.Contains(t, event, consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath+", "+
+						consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol))
+					assert.Contains(t, event, "readinessProbe")
+				}
+				assert.Empty(t, recorder.Events, "one rejection must not also emit an ignored-annotation warning")
 			default:
 				t.Fatalf("expected a %s warning event on the Service", tt.reason)
 			}

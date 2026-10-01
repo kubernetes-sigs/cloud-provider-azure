@@ -1129,7 +1129,19 @@ func (s *ServiceUpdater) inboundDeletionBinding(ctx context.Context, name string
 	if err != nil || id == nil || strings.EqualFold(id.String(), managedPublicIPID(PublicIPName(name), dt.config)) {
 		return nil, err
 	}
-	return dt.readInboundPublicIP(ctx, name, "", id, true)
+	binding, err := dt.readInboundPublicIP(ctx, name, "", id, true)
+	if err != nil {
+		return nil, err
+	}
+	// A timed-out LB delete can still complete in Azure. A retry must not
+	// mistake the missing frontend for a Service using the generated IP.
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if op == nil || dt.pendingServiceOps[name] != op || op.State != StateDeletionInProgress || op.publicIP != nil {
+		return nil, fmt.Errorf("service %q changed while reading its frontend for deletion", name)
+	}
+	op.publicIP = binding
+	return binding, nil
 }
 
 func (s *ServiceUpdater) deleteManagedInboundPublicIP(ctx context.Context, serviceName string) error {

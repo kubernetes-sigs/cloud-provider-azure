@@ -585,17 +585,24 @@ func TestRecoverStuckFinalizers_RemovesFinalizerWhenNoAzureResource(t *testing.T
 		},
 		Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
 	}
-	kube := fake.NewSimpleClientset(svc)
+	named := svc.DeepCopy()
+	named.Name, named.UID = "named", "uid-named"
+	named.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "customer-ip"}
+	kube := fake.NewSimpleClientset(svc, named)
 	dt := newTestDiffTracker()
 	dt.kubeClient = kube
-	services := &v1.ServiceList{Items: []v1.Service{*svc}}
+	services := &v1.ServiceList{Items: []v1.Service{*svc, *named}}
 
-	recoverStuckFinalizers(context.Background(), dt, services, nil, nil, utilsets.NewString(), nil)
+	retries := recoverStuckFinalizers(context.Background(), dt, services, nil, nil, utilsets.NewString(), utilsets.NewString("customer-ip"))
+	assert.Empty(t, retries)
+	assert.Empty(t, dt.pendingServiceOps)
 
-	got, err := kube.CoreV1().Services("default").Get(context.Background(), "svc-clean", metav1.GetOptions{})
-	assert.NoError(t, err)
-	assert.False(t, hasServiceGatewayFinalizer(got),
-		"finalizer with no Azure resource must be removed since there is nothing to clean up")
+	for _, service := range services.Items {
+		got, err := kube.CoreV1().Services(service.Namespace).Get(context.Background(), service.Name, metav1.GetOptions{})
+		if assert.NoError(t, err) {
+			assert.False(t, hasServiceGatewayFinalizer(got), "a named reference alone does not require Azure cleanup")
+		}
+	}
 }
 
 // TestRecoverStuckFinalizers_SeedsAllDualStackAddresses verifies that a Terminating dual-stack egress
@@ -3457,6 +3464,8 @@ func TestInitializeFromClusterRecoversServingNICPolicyAfterRejectedUpdate(t *tes
 	}{
 		{"rejected replacement", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, false, false},
 		{"rejected prefix change", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, false, false},
+		{"rejected health probe", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, false, false},
+		{"rejected private link", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, true, false, false},
 		{"rejected BYO removal", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, false, false},
 		{"rejected BYO group change", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, false, false, false},
 		{"rejected removal", "20.0.0.0/8", "10.0.0.1", "10.1.0.1", "10.1.0.2", "203.0.113.1", "20.1.2.3", "40.1.2.3", v1.IPv4Protocol, discoveryv1.AddressTypeIPv4, true, false, false},
@@ -3493,6 +3502,10 @@ func TestInitializeFromClusterRecoversServingNICPolicyAfterRejectedUpdate(t *tes
 			attachTestPublicIP(&pip, "svc-lb", seed.config)
 			service = service.DeepCopy()
 			switch scenario.name {
+			case "rejected health probe":
+				service.Annotations[consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath] = "/healthz"
+			case "rejected private link":
+				service.Annotations[consts.ServiceAnnotationPLSCreation] = "true"
 			case "rejected BYO removal", "rejected BYO group change":
 				group := "network-rg"
 				if scenario.name == "rejected BYO group change" {
@@ -3644,6 +3657,8 @@ func TestInitializeFromClusterRecoversServingNICPolicyAfterRejectedUpdate(t *tes
 			assert.Zero(t, lbWrites.Load(), "recovering existing policy must not apply the rejected LB configuration")
 			service.Spec.SessionAffinity = v1.ServiceAffinityNone
 			delete(service.Annotations, consts.ServiceAnnotationPIPPrefixIDDualStack[false])
+			delete(service.Annotations, consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath)
+			delete(service.Annotations, consts.ServiceAnnotationPLSCreation)
 			if scenario.name == "rejected BYO removal" || scenario.name == "rejected BYO group change" {
 				service.Spec.LoadBalancerIP = ""
 				service.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "customer-ip"
@@ -5666,18 +5681,24 @@ func initializeAsync(ctx context.Context, clients *initClients, services ...*v1.
 func TestInitializeFromCluster_CompletesWhenEveryAdditionIsDeclinedByAdmission(t *testing.T) {
 	withInitialSyncProgressInterval(t, time.Hour)
 	clients := newInitClients(t, nil, nil)
+	pls, probe := newInboundService("pls"), newInboundService("probe")
+	pls.Name, probe.Name = "private-link", "health-probe"
+	pls.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: "true"}
+	probe.Annotations = map[string]string{consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol): "http"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	select {
-	case r := <-initializeAsync(ctx, clients, internalLBService()):
+	case r := <-initializeAsync(ctx, clients, internalLBService(), pls, probe):
 		assert.NoError(t, r.err)
 		if assert.NotNil(t, r.dt) {
 			defer cleanupOnError(r.dt)
 			assert.True(t, r.dt.InitialSyncDone)
 			r.dt.mu.Lock()
 			assert.True(t, r.dt.K8sResources.Services.Has(inboundServiceName("11111111-1111-1111-1111-111111111111")))
+			assert.True(t, r.dt.K8sResources.Services.Has(ServiceName(pls)))
+			assert.True(t, r.dt.K8sResources.Services.Has(ServiceName(probe)))
 			assert.Empty(t, r.dt.pendingServiceOps)
 			r.dt.mu.Unlock()
 		}

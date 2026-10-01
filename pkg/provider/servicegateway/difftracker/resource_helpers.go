@@ -775,6 +775,25 @@ func validatePublicIPAnnotations(service *v1.Service, config *InboundConfig) err
 	return nil
 }
 
+var portHealthProbeRE = regexp.MustCompile(`^service\.beta\.kubernetes\.io/port_[0-9]+_health-probe_`)
+
+func healthProbeAnnotations(annotations map[string]string) []string {
+	var probes []string
+	for key := range annotations {
+		switch key {
+		case consts.ServiceAnnotationLoadBalancerHealthProbeProtocol, consts.ServiceAnnotationLoadBalancerHealthProbeInterval,
+			consts.ServiceAnnotationLoadBalancerHealthProbeNumOfProbe, consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath:
+		default:
+			if !portHealthProbeRE.MatchString(key) {
+				continue
+			}
+		}
+		probes = append(probes, key)
+	}
+	slices.Sort(probes)
+	return probes
+}
+
 // Supported bounds for the idle-timeout annotation. Azure Load Balancer accepts 4-30 minutes, and
 // buildInboundServiceResources enforces the same range when it builds the rule; admission uses these
 // constants so a value cannot pass here and then park the Service when the build rejects it.
@@ -811,6 +830,20 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 		return nil, &InboundConfigValidationError{
 			Reason:  "UnsupportedAccessRestriction",
 			Message: fmt.Sprintf("%s is not supported when ServiceGateway is enabled; use %q for source filtering and expose only the required Service ports", setting, consts.ServiceAnnotationAllowedIPRanges),
+		}
+	}
+
+	if consts.IsPLSEnabled(service.Annotations) {
+		return nil, &InboundConfigValidationError{
+			Reason:  "UnsupportedPrivateLinkService",
+			Message: fmt.Sprintf("ServiceGateway does not support Private Link Services; remove %q or set it to false", consts.ServiceAnnotationPLSCreation),
+		}
+	}
+
+	if probes := healthProbeAnnotations(service.Annotations); len(probes) != 0 {
+		return nil, &InboundConfigValidationError{
+			Reason:  "UnsupportedHealthProbe",
+			Message: fmt.Sprintf("ServiceGateway load balancers do not support health probes; remove %s and use a pod readinessProbe to control which backends receive traffic", strings.Join(probes, ", ")),
 		}
 	}
 

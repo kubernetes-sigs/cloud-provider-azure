@@ -33,10 +33,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/tests/e2e/utils"
 )
 
-// The difftracker rejects two service shapes it cannot map to a PodIP backend, parking the
-// service terminally (no Azure resources): a named targetPort (cannot be resolved to a
-// concrete backend port) and a dual-stack service (a PodIP backend pool is single-family).
-// These specs assert the service never provisions an LB.
+// Rejected Services must emit a specific warning without provisioning Azure resources.
 var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 	basename := "slb-validation-test"
 
@@ -72,14 +69,14 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 	})
 
 	// expectServiceWarningEvent asserts a warning event with the given reason is recorded on the service.
-	expectServiceWarningEvent := func(serviceName, reason string) {
+	expectServiceWarningEvent := func(serviceUID, reason string) {
 		Eventually(func() bool {
 			events, err := cs.CoreV1().Events(ns.Name).List(context.TODO(), metav1.ListOptions{})
 			if err != nil {
 				return false
 			}
 			for _, e := range events.Items {
-				if e.InvolvedObject.Name == serviceName && e.Reason == reason {
+				if e.InvolvedObject.Kind == "Service" && string(e.InvolvedObject.UID) == serviceUID && e.Type == v1.EventTypeWarning && e.Reason == reason {
 					return true
 				}
 			}
@@ -96,7 +93,7 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 	// event as the positive signal that the CCM decided to reject rather than not having got to it.
 	expectTerminallyRejected := func(serviceName, serviceUID, reason, why string) {
 		By("Verifying a warning event records the rejection reason")
-		expectServiceWarningEvent(serviceName, reason)
+		expectServiceWarningEvent(serviceUID, reason)
 
 		By("Verifying no Azure or Service Gateway resources were provisioned")
 		Consistently(func() error {
@@ -296,7 +293,7 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 		utils.Logf("✓ Internal service was rejected with a warning event and no Azure resources")
 	})
 
-	It("should reject unsupported restrictions, invalid Public IP selectors and reserved tags", func() {
+	It("should reject unsupported restrictions, Private Link, health probes and invalid Public IP settings", func() {
 		cases := []struct {
 			name   string
 			reason string
@@ -313,6 +310,15 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 			}},
 			{"no-lb-rule", "UnsupportedAccessRestriction", func(s *v1.Service) {
 				s.Annotations = map[string]string{"service.beta.kubernetes.io/port_80_no_lb_rule": "true"}
+			}},
+			{"private-link", "UnsupportedPrivateLinkService", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: "true"}
+			}},
+			{"health-probe", "UnsupportedHealthProbe", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath: "/healthz"}
+			}},
+			{"port-health-probe", "UnsupportedHealthProbe", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol): "http"}
 			}},
 			{"invalid-address", "InvalidLoadBalancerIP", func(s *v1.Service) {
 				s.Annotations = map[string]string{"service.beta.kubernetes.io/azure-load-balancer-ipv4": "203.0.113"}
@@ -344,7 +350,7 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 
 		for _, tc := range cases {
 			By("Verifying the " + tc.name + " service is rejected with " + tc.reason)
-			expectServiceWarningEvent(tc.name, tc.reason)
+			expectServiceWarningEvent(uids[tc.name], tc.reason)
 		}
 
 		By("Verifying none of the services provisioned Azure or Service Gateway resources")
@@ -368,7 +374,7 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 		}, 45*time.Second, defaultPollInterval).Should(Succeed(),
 			"a setting ServiceGateway cannot honour must be rejected (no PIP/LB/SGW registration)")
 
-		utils.Logf("✓ Services with unsupported access or inconsistent Public IP settings were rejected")
+		utils.Logf("✓ All rejected Services remained unprovisioned")
 	})
 
 	It("should provision a service whose source ranges allow every address", func() {

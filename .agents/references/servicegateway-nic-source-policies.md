@@ -96,8 +96,12 @@ no SGW restriction. Initial work is queued before the existing workers start.
 Before accepting ports or sources, SGW checks the Service's Public IP selector
 against the binding on its operation. A different IP, resource group or prefix
 rejects the whole edit; endpoint changes still use the accepted configuration.
+Private Link creation and global or per-port LB health probes also reject the
+whole edit at startup and runtime. Use pod readiness probes for backend readiness.
 An explicit name or address requires an existing IP. Only the generated,
 CCM-marked default is managed; a referenced IP is never tagged or deleted.
+Deletion retains a discovered reference on the operation so a retry after the
+LB disappears cannot fall back to cleaning up the generated IP.
 Startup matches each settled frontend to its Public IP by full network-subscription
 ARM ID. It reuses the listed resources and reads out-of-group IPs by ID. Status
 and NIC policy recovery use the same observation. A detached default can preserve

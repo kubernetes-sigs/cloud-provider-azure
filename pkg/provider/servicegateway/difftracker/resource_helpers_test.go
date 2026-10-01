@@ -1055,6 +1055,9 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 		reason string
 	}{
 		{"sessionAffinity ClientIP", func(s *v1.Service) { s.Spec.SessionAffinity = v1.ServiceAffinityClientIP }, "UnsupportedSessionAffinity"},
+		{"Private Link Service", func(s *v1.Service) {
+			s.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: "True"}
+		}, "UnsupportedPrivateLinkService"},
 		{"loadBalancerIP that is not an address", func(s *v1.Service) { s.Spec.LoadBalancerIP = "not-an-ip" }, "InvalidLoadBalancerIP"},
 		{"IPv6 loadBalancerIP on an IPv4 Service", func(s *v1.Service) { s.Spec.LoadBalancerIP = "2001:db8::1" }, "InvalidLoadBalancerIP"},
 		{"loadBalancerSourceRanges", func(s *v1.Service) { s.Spec.LoadBalancerSourceRanges = []string{"203.0.113.0/24"} }, "UnsupportedAccessRestriction"},
@@ -1168,6 +1171,7 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 			consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges:       "false",
 			consts.ServiceAnnotationPIPNameDualStack[false]:                     "",
 			consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule): "false",
+			consts.ServiceAnnotationPLSCreation:                                 "false",
 		}
 		config, err := AdmitInboundService(svc)
 		assert.NoError(t, err)
@@ -1270,6 +1274,43 @@ func TestAdmitInboundService_RejectsUnimplementedSpecFields(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotNil(t, config)
 	})
+}
+
+func TestAdmitInboundService_HealthProbeAnnotations(t *testing.T) {
+	for _, key := range []string{
+		consts.ServiceAnnotationLoadBalancerHealthProbeProtocol,
+		consts.ServiceAnnotationLoadBalancerHealthProbeInterval,
+		consts.ServiceAnnotationLoadBalancerHealthProbeNumOfProbe,
+		consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath,
+		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol),
+		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsPort),
+		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProbeInterval),
+		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsNumOfProbe),
+		consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsRequestPath),
+	} {
+		t.Run(key, func(t *testing.T) {
+			svc := newInboundService("probe")
+			svc.Annotations = map[string]string{key: "", consts.ServiceAnnotationAllowedIPRanges: "20.0.0.0/8"}
+			config, err := AdmitInboundService(svc)
+			assert.Nil(t, config)
+			var rejection *InboundConfigValidationError
+			if assert.ErrorAs(t, err, &rejection) {
+				assert.Equal(t, "UnsupportedHealthProbe", rejection.Reason)
+				assert.Contains(t, rejection.Message, key)
+				assert.Contains(t, rejection.Message, "readinessProbe")
+			}
+		})
+	}
+
+	svc := newInboundService("unrelated")
+	svc.Annotations = map[string]string{
+		"example.com/port_80_health-probe_protocol": "https",
+		consts.ServiceAnnotationAllowedIPRanges:     "20.0.0.0/8",
+		consts.ServiceAnnotationPLSCreation:         "false",
+	}
+	config, err := AdmitInboundService(svc)
+	assert.NoError(t, err)
+	assert.True(t, nsgPolicyEnabled(config))
 }
 
 func TestAdmitInboundService_InvalidPublicIPTags(t *testing.T) {

@@ -19,12 +19,14 @@ package difftracker
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
@@ -173,7 +175,7 @@ func TestServiceUpdaterDeleteInboundService_FinalizerFailureRetries(t *testing.T
 
 func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 	const address = "20.0.0.7"
-	for _, scenario := range []string{"recorded", "restarted", "withdrawal failure", "unreadable LB", "replacement Service"} {
+	for _, scenario := range []string{"recorded", "restarted", "superseded deletion", "withdrawal failure", "unreadable LB", "replacement Service"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			m := newOutboundMocks(ctrl)
@@ -194,13 +196,21 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 			op.Config.Namespace, op.Config.Name = svc.Namespace, svc.Name
 			id := publicIPAddressID("sub", "other", "mine")
 			switch scenario {
-			case "restarted":
+			case "restarted", "superseded deletion":
 				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(servingLB(t, name, id, dt.config), nil)
 				pip := userPIP("mine", address)
 				pip.ID = ptr.To(id)
 				pip.Tags = map[string]*string{consts.ServiceTagKey: ptr.To("default/svc"), consts.ClusterNameKey: ptr.To("cluster")}
 				attachTestPublicIP(pip, name, dt.config)
-				m.pip.EXPECT().Get(gomock.Any(), "other", "mine", nil).Return(pip, nil)
+				m.pip.EXPECT().Get(gomock.Any(), "other", "mine", nil).DoAndReturn(
+					func(context.Context, string, string, *string) (*armnetwork.PublicIPAddress, error) {
+						if scenario == "superseded deletion" {
+							dt.mu.Lock()
+							dt.pendingServiceOps[name] = &ServiceOperationState{ServiceName: name, State: StateDeletionInProgress}
+							dt.mu.Unlock()
+						}
+						return pip, nil
+					})
 			case "unreadable LB":
 				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, errors.New("temporarily unavailable"))
 			default:
@@ -211,7 +221,7 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 					return true, nil, errors.New("apiserver unavailable")
 				})
 			}
-			retry := scenario == "withdrawal failure" || scenario == "unreadable LB"
+			retry := scenario == "withdrawal failure" || scenario == "unreadable LB" || scenario == "superseded deletion"
 			if !retry {
 				lbs.EXPECT().Delete(gomock.Any(), "rg", name).Return(nil)
 				m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(2)
@@ -222,6 +232,10 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 			assert.True(t, called)
 			assert.Equal(t, !retry, success, "%v", err)
 			assert.Equal(t, retry, err != nil)
+			if scenario == "superseded deletion" {
+				assert.Nil(t, op.publicIP)
+				assert.Nil(t, dt.pendingServiceOps[name].publicIP)
+			}
 			after, err := kube.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
 			assert.NoError(t, err)
 			if retry || scenario == "replacement Service" {
@@ -233,6 +247,49 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServiceUpdaterDeleteInboundService_RetainsReferencedIPAcrossRetry(t *testing.T) {
+	const address = "20.0.0.7"
+	svc := deletionTestService()
+	svc.Spec.Type = v1.ServiceTypeClusterIP
+	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: address}, {Hostname: "keep"}}
+	name := ServiceName(svc)
+	kube := fake.NewSimpleClientset(svc)
+	ctrl := gomock.NewController(t)
+	m := newOutboundMocks(ctrl)
+	lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+	m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+	dt := deletionTestDiffTracker(kube, m.factory)
+	op := dt.pendingServiceOps[name]
+	op.Config.Namespace, op.Config.Name = svc.Namespace, svc.Name
+
+	pip := userPIP("mine", address)
+	pip.ID = ptr.To(publicIPAddressID("sub", "other", "mine"))
+	attachTestPublicIP(pip, name, dt.config)
+	lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(servingLB(t, name, *pip.ID, dt.config), nil)
+	m.pip.EXPECT().Get(gomock.Any(), "other", "mine", nil).Return(pip, nil)
+	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(4)
+	gomock.InOrder(
+		lbs.EXPECT().Delete(gomock.Any(), "rg", name).Return(context.DeadlineExceeded),
+		lbs.EXPECT().Delete(gomock.Any(), "rg", name).Return(notFoundError()),
+	)
+	worker := deletionTestUpdater(dt, dt.OnServiceCreationComplete)
+	worker.deleteInboundService(name, "timeout")
+	current, err := kube.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, svc.Status.LoadBalancer.Ingress[1:], current.Status.LoadBalancer.Ingress)
+	assert.True(t, hasServiceGatewayFinalizer(current))
+	assert.Equal(t, StateDeletionInProgress, op.State)
+	assert.False(t, op.NextRetryAt.IsZero())
+
+	worker.deleteInboundService(name, "already-gone")
+	current, err = kube.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.False(t, hasServiceGatewayFinalizer(current))
+	assert.Equal(t, svc.Status.LoadBalancer.Ingress[1:], current.Status.LoadBalancer.Ingress)
+	assert.Equal(t, 1, statusWrites(kube))
+	assert.NotContains(t, dt.pendingServiceOps, name)
 }
 
 // TestServiceUpdaterDeleteInboundService_Succeeds verifies the happy path: Azure cleanup
@@ -426,6 +483,14 @@ func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T
 		{
 			name:     "a failed status write keeps the Public IP for the retry",
 			attempts: []attempt{{writeFails: true, wantIngress: advertised}, retried},
+		},
+		{
+			name:     "retry a throttled Public IP delete",
+			attempts: []attempt{{deleted: true, deleteErr: &azcore.ResponseError{StatusCode: http.StatusTooManyRequests}}, retried},
+		},
+		{
+			name:     "retry a temporarily unavailable Public IP delete",
+			attempts: []attempt{{deleted: true, deleteErr: &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}}, retried},
 		},
 		{
 			// Azure finished the delete after the poll gave up, so the retry finds the Public IP gone
