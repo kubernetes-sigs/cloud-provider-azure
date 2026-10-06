@@ -636,11 +636,13 @@ func parsePublicIPTags(annotations map[string]string, annotation string) (map[st
 		return nil, nil
 	}
 	tags := make(map[string]string)
-	if strings.TrimSpace(value) == "" {
+	value = strings.TrimSpace(value)
+	if value == "" {
 		return tags, nil
 	}
+	value = strings.TrimSuffix(value, consts.TagsDelimiter)
 	seen := make(map[string]bool)
-	for pair := range strings.SplitSeq(value, ",") {
+	for pair := range strings.SplitSeq(value, consts.TagsDelimiter) {
 		key, val, ok := strings.Cut(pair, "=")
 		key = strings.TrimSpace(key)
 		if !ok || key == "" || strings.Contains(val, "=") {
@@ -659,15 +661,13 @@ func parsePublicIPTags(annotations map[string]string, annotation string) (map[st
 	return tags, nil
 }
 
-// publicIPPrefixID returns the prefix annotation for the Service's family, the way the Azure provider
-// picks it: an IPv6 Service prefers the -ipv6 annotation and falls back to the plain one.
+// A single-stack IPv6 Service can use the plain name or prefix as a fallback.
+func publicIPAnnotationKey(service *v1.Service, keys map[bool]string) string {
+	return keys[isIPv6Service(service) && strings.TrimSpace(service.Annotations[keys[true]]) != ""]
+}
+
 func publicIPPrefixID(service *v1.Service) string {
-	if isIPv6Service(service) {
-		if id := strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[true]]); id != "" {
-			return id
-		}
-	}
-	return strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]])
+	return strings.TrimSpace(service.Annotations[publicIPAnnotationKey(service, consts.ServiceAnnotationPIPPrefixIDDualStack)])
 }
 
 func isIPv6Service(service *v1.Service) bool {
@@ -676,12 +676,7 @@ func isIPv6Service(service *v1.Service) bool {
 
 // selectedPublicIPName returns the Public IP name annotation for the Service's family, picked like the prefix.
 func selectedPublicIPName(service *v1.Service) string {
-	if isIPv6Service(service) {
-		if name := strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPNameDualStack[true]]); name != "" {
-			return name
-		}
-	}
-	return strings.TrimSpace(service.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]])
+	return strings.TrimSpace(service.Annotations[publicIPAnnotationKey(service, consts.ServiceAnnotationPIPNameDualStack)])
 }
 
 // selectedLoadBalancerIP returns the address annotation of the Service's family, else spec.loadBalancerIP,
@@ -751,9 +746,8 @@ func allowsAllSources(ranges []string, ipv6 bool) bool {
 
 var publicIPNameRE = regexp.MustCompile(fmt.Sprintf(`^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,%d}[a-zA-Z0-9_])?$`, publicIPNameMaxLength-2))
 
-func validatePublicIPAnnotations(service *v1.Service, config *InboundConfig) error {
-	ipv6 := isIPv6Service(service)
-	address := consts.ServiceAnnotationLoadBalancerIPDualStack[ipv6]
+func validateInboundAnnotations(service *v1.Service, config *InboundConfig) error {
+	address := consts.ServiceAnnotationLoadBalancerIPDualStack[isIPv6Service(service)]
 	if raw := strings.TrimSpace(service.Spec.LoadBalancerIP); raw != "" && strings.TrimSpace(service.Annotations[address]) != "" {
 		if ip := net.ParseIP(raw); ip == nil || ip.String() != config.LoadBalancerIP {
 			return &InboundConfigValidationError{
@@ -761,15 +755,43 @@ func validatePublicIPAnnotations(service *v1.Service, config *InboundConfig) err
 			}
 		}
 	}
-	// An opposite-family selector alone must not silently allocate a default address.
-	for _, keys := range []map[bool]string{consts.ServiceAnnotationLoadBalancerIPDualStack, consts.ServiceAnnotationPIPNameDualStack, consts.ServiceAnnotationPIPPrefixIDDualStack} {
-		if ipv6 && keys[true] != address {
-			continue // The plain name and prefix are also the IPv6 fallback.
-		}
-		if strings.TrimSpace(service.Annotations[keys[!ipv6]]) != "" && strings.TrimSpace(service.Annotations[keys[ipv6]]) == "" {
-			return &InboundConfigValidationError{
-				Reason: "ConflictingPublicIPSettings", Message: fmt.Sprintf("%q does not apply to this Service; use %q instead", keys[!ipv6], keys[ipv6]),
+
+	name := publicIPAnnotationKey(service, consts.ServiceAnnotationPIPNameDualStack)
+	prefix := publicIPAnnotationKey(service, consts.ServiceAnnotationPIPPrefixIDDualStack)
+	var unsupported []string
+	for key, value := range service.Annotations {
+		switch key {
+		case address, name, prefix, consts.ServiceAnnotationAllowedIPRanges,
+			consts.ServiceAnnotationLoadBalancerIdleTimeout, consts.ServiceAnnotationAzurePIPTags,
+			consts.ServiceAnnotationIPTagsForPublicIP, consts.ServiceAnnotationDNSLabelName:
+			continue
+		case consts.ServiceAnnotationLoadBalancerResourceGroup:
+			if config.selectsPublicIP() {
+				continue
 			}
+		case consts.ServiceAnnotationLoadBalancerInternal, consts.ServiceAnnotationPLSCreation,
+			consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges:
+			if strings.EqualFold(value, "false") {
+				continue
+			}
+		default:
+			if strings.HasPrefix(key, consts.PortAnnotationPrefix) {
+				if strings.EqualFold(value, "false") && slices.ContainsFunc(service.Spec.Ports, func(port v1.ServicePort) bool {
+					return key == consts.BuildAnnotationKeyForPort(port.Port, consts.PortAnnotationNoLBRule)
+				}) {
+					continue
+				}
+			} else if !strings.HasPrefix(key, consts.ServiceAnnotationAzurePrefix) {
+				continue
+			}
+		}
+		unsupported = append(unsupported, key)
+	}
+	if len(unsupported) != 0 {
+		slices.Sort(unsupported)
+		return &InboundConfigValidationError{
+			Reason:  "UnsupportedAnnotations",
+			Message: fmt.Sprintf("these annotations have no effect for this Service with ServiceGateway enabled; remove them: %s", strings.Join(unsupported, ", ")),
 		}
 	}
 	return nil
@@ -876,10 +898,12 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 	if err != nil {
 		return nil, &InboundConfigValidationError{Reason: "InvalidIPTags", Message: err.Error()}
 	}
-	if err := ValidateInboundConfig(inboundConfig); err != nil {
-		return nil, err
+	if len(inboundConfig.IPFamilies) <= 1 && inboundConfig.InvalidAllowedRanges == "" {
+		if err := validateInboundAnnotations(service, inboundConfig); err != nil {
+			return nil, err
+		}
 	}
-	if err := validatePublicIPAnnotations(service, inboundConfig); err != nil {
+	if err := ValidateInboundConfig(inboundConfig); err != nil {
 		return nil, err
 	}
 	return inboundConfig, nil

@@ -211,6 +211,20 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 			reason: "InvalidLoadBalancerIP",
 		},
 		{
+			name: "only ineffective annotations appear in sorted order",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{
+					consts.BuildAnnotationKeyForPort(8080, consts.PortAnnotationNoLBRule): "false",
+					consts.ServiceAnnotationLoadBalancerMode:                              "auto",
+					consts.ServiceAnnotationDisableLoadBalancerFloatingIP:                 "true",
+					consts.ServiceAnnotationAllowedIPRanges:                               "20.0.0.0/8",
+					consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule):   "False",
+					"example.com/azure-annotation":                                        "ignored",
+				}
+			},
+			reason: "UnsupportedAnnotations",
+		},
+		{
 			name: "reserved public IP tag",
 			mutate: func(svc *v1.Service) {
 				svc.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "team=a,K8S-Azure-CCM-Managed=false"}
@@ -247,6 +261,13 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 					assert.Contains(t, event, consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath+", "+
 						consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol))
 					assert.Contains(t, event, "readinessProbe")
+				}
+				if tt.reason == "UnsupportedAnnotations" {
+					assert.Contains(t, event, "remove them: "+consts.ServiceAnnotationDisableLoadBalancerFloatingIP+", "+
+						consts.ServiceAnnotationLoadBalancerMode+", "+consts.BuildAnnotationKeyForPort(8080, consts.PortAnnotationNoLBRule))
+					assert.NotContains(t, event, consts.ServiceAnnotationAllowedIPRanges)
+					assert.NotContains(t, event, consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule))
+					assert.NotContains(t, event, "example.com")
 				}
 				assert.Empty(t, recorder.Events, "one rejection must not also emit an ignored-annotation warning")
 			default:

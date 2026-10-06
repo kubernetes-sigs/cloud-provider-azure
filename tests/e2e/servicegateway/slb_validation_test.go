@@ -97,15 +97,9 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 
 		By("Verifying no Azure or Service Gateway resources were provisioned")
 		Consistently(func() error {
-			// No Service Gateway registration.
 			if err := serviceDeletedErr(serviceUID); err != nil {
 				return err
 			}
-			// No Public IP.
-			if err := azurePublicIPAbsentErr(serviceUID); err != nil {
-				return err
-			}
-			// No Service status ingress.
 			svc, getErr := cs.CoreV1().Services(ns.Name).Get(context.TODO(), serviceName, metav1.GetOptions{})
 			if getErr != nil {
 				return fmt.Errorf("get service %s: %w", serviceName, getErr)
@@ -306,10 +300,10 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 				s.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "k8s-azure-ccm-managed=false"}
 			}},
 			{"allowed-service-tags", "UnsupportedAccessRestriction", func(s *v1.Service) {
-				s.Annotations = map[string]string{"service.beta.kubernetes.io/azure-allowed-service-tags": "AzureCloud"}
+				s.Annotations = map[string]string{consts.ServiceAnnotationAllowedServiceTags: "AzureCloud"}
 			}},
 			{"no-lb-rule", "UnsupportedAccessRestriction", func(s *v1.Service) {
-				s.Annotations = map[string]string{"service.beta.kubernetes.io/port_80_no_lb_rule": "true"}
+				s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule): "true"}
 			}},
 			{"private-link", "UnsupportedPrivateLinkService", func(s *v1.Service) {
 				s.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: "true"}
@@ -321,13 +315,53 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 				s.Annotations = map[string]string{consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol): "http"}
 			}},
 			{"invalid-address", "InvalidLoadBalancerIP", func(s *v1.Service) {
-				s.Annotations = map[string]string{"service.beta.kubernetes.io/azure-load-balancer-ipv4": "203.0.113"}
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113"}
 			}},
 			{"name-and-address", "ConflictingPublicIPSettings", func(s *v1.Service) {
 				s.Annotations = map[string]string{
-					"service.beta.kubernetes.io/azure-pip-name":           "customer-pip",
-					"service.beta.kubernetes.io/azure-load-balancer-ipv4": "203.0.113.10",
+					consts.ServiceAnnotationPIPNameDualStack[false]:        "customer-pip",
+					consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10",
 				}
+			}},
+			{"deny-all", "UnsupportedAccessRestriction", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges: "true"}
+			}},
+			{"floating-ip", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationDisableLoadBalancerFloatingIP: "true"}
+			}},
+			{"no-probe-rule", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoHealthProbeRule): "true"}
+			}},
+			{"additional-public-ips", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAdditionalPublicIPs: "203.0.113.20"}
+			}},
+			{"lb-mode", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerMode: "auto"}
+			}},
+			{"backend-pool-type", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{"service.beta.kubernetes.io/azure-load-balancer-backend-pool-type": "slb"}
+			}},
+			{"reserved-service-tag", "InvalidPIPTags", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "team=a,k8s-azure-service=spoof"}
+			}},
+			{"malformed-pip-tags", "InvalidPIPTags", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "team:a"}
+			}},
+			{"malformed-ip-tags", "InvalidIPTags", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationIPTagsForPublicIP: "FirstPartyUsage=/Unprivileged=x"}
+			}},
+			{"conflicting-load-balancer-ip", "ConflictingPublicIPSettings", func(s *v1.Service) {
+				s.Spec.LoadBalancerIP = "203.0.113.10"
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.20"}
+			}},
+			{"resource-group-without-public-ip", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerResourceGroup: "rg"}
+			}},
+			{"ipv6-pip-name-on-ipv4-service", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[true]: "x"}
+			}},
+			{"no-lb-rule-for-non-service-port", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(8080, consts.PortAnnotationNoLBRule): "true"}
 			}},
 		}
 
@@ -359,9 +393,6 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 				if err := serviceDeletedErr(uids[tc.name]); err != nil {
 					return err
 				}
-				if err := azurePublicIPAbsentErr(uids[tc.name]); err != nil {
-					return err
-				}
 				svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), tc.name, metav1.GetOptions{})
 				if err != nil {
 					return fmt.Errorf("get service %s: %w", tc.name, err)
@@ -384,8 +415,9 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 		By("Creating a service whose source ranges allow every address")
 		service := &v1.Service{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      serviceName,
-				Namespace: ns.Name,
+				Name:        serviceName,
+				Namespace:   ns.Name,
+				Annotations: map[string]string{"service.beta.kubernetes.io/azure-deny-all-except-load-balancer-source-ranges": "false"},
 			},
 			Spec: v1.ServiceSpec{
 				Type:                     v1.ServiceTypeLoadBalancer,

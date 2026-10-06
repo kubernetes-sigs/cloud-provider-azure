@@ -901,7 +901,23 @@ func TestServiceUpdaterUpdateInboundService_ReconcilesPublicIP(t *testing.T) {
 			p.Properties.IPTags = ipTagsFromMap(map[string]string{"RoutingPreference": "Internet"})
 			c.IPTags = map[string]string{}
 		}},
+		{name: "other tag type changed", enabled: true, terminal: true, edit: func(c *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.IPTags = ipTagsFromMap(map[string]string{"RoutingPreference": "Internet"})
+			c.IPTags = map[string]string{"RoutingPreference": "MicrosoftNetwork"}
+		}},
+		{name: "inherited IP tags cannot change even with mutation enabled", enabled: true, terminal: true, edit: func(c *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID)}
+			c.IPTags = map[string]string{"FirstPartyUsage": "/NonProd"}
+		}},
+		{name: "matching inherited IP tags allow metadata updates", wantPut: true, edit: func(c *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID)}
+			c.IPTags = map[string]string{"FirstPartyUsage": "/Prod"}
+		}},
 		{name: "prefix change", terminal: true, edit: func(c *InboundConfig, _ *armnetwork.PublicIPAddress) { c.PIPPrefixID = testPrefixID }},
+		{name: "same prefix in different case", wantPut: true, edit: func(c *InboundConfig, p *armnetwork.PublicIPAddress) {
+			p.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID)}
+			c.PIPPrefixID = strings.ToUpper(testPrefixID)
+		}},
 		{name: "prefix omission keeps allocation", wantPut: true, edit: func(_ *InboundConfig, p *armnetwork.PublicIPAddress) {
 			p.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID)}
 		}},
@@ -1216,6 +1232,7 @@ func (w *publicIPWorld) run(t *testing.T, rawUID string, update bool, config *In
 	w.tracked = dt.NRPResources.LoadBalancers.Has(uid)
 	dt.mu.Unlock()
 	current, _ := kube.CoreV1().Services("ns").Get(context.Background(), "svc", metav1.GetOptions{})
+	w.ingress = ingressIP(current)
 	_, success, err := got.result()
 	return success, current, err
 }

@@ -91,8 +91,18 @@ Node Ready-only changes do not request NSG work.
 Unexpected custom rules on an owned NSG are rejected, not merged or overwritten.
 Service policy retirement uses the existing `DeleteService` path and startup
 recovery, not a separate Service informer handler.
-No additional feature flag controls source filtering; an absent annotation adds
-no SGW restriction. Initial work is queued before the existing workers start.
+No additional feature flag controls source filtering. An absent
+`azure-allowed-ip-ranges` adds no SGW restriction; empty or malformed values
+produce `InvalidAllowedIPRanges`. Initial work is queued before the existing workers start.
+
+SGW admits single-stack public Services with numeric TCP/UDP target ports.
+Kubernetes handles Service selectors, NodePort allocation and endpoint readiness.
+Both external traffic policies use Ready pod IPs. SGW accepts the TCP idle
+timeout, but not ClientIP affinity, internal LBs or restrictive legacy source
+ranges. Unused `service.beta.kubernetes.io/azure-*` and `port_*` keys produce
+one `UnsupportedAnnotations` warning listing the keys to remove. For example,
+`port_80_no_lb_rule=false` is a no-op only if 80 is a Service port.
+
 Before accepting ports or sources, SGW checks the Service's Public IP selector
 against the binding on its operation. A different IP, resource group or prefix
 rejects the whole edit; endpoint changes still use the accepted configuration.
@@ -100,6 +110,14 @@ Private Link creation and global or per-port LB health probes also reject the
 whole edit at startup and runtime. Use pod readiness probes for backend readiness.
 An explicit name or address requires an existing IP. Only the generated,
 CCM-marked default is managed; a referenced IP is never tagged or deleted.
+IPv6 Services use the plain name or prefix only without an IPv6-specific value.
+The Service resource-group annotation applies to an explicit IP selection,
+not to the LB. A missing IP (`PublicIPNotFound`) or a busy IP
+(`SharedPublicIPNotSupported`) is retried without allocating a fallback.
+On a managed default, omitting DNS or IP tags preserves them; empty values
+request removal. Changes to existing IP tags require
+`enableIPTagMutationForExistingPublicIP`, no prefix and only a
+`FirstPartyUsage` difference. Removing the prefix annotation retains the allocation.
 Deletion retains a discovered reference on the operation so a retry after the
 LB disappears cannot fall back to cleaning up the generated IP.
 Startup matches each settled frontend to its Public IP by full network-subscription
