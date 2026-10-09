@@ -1417,7 +1417,7 @@ func TestServiceUpdaterExistingPublicIP(t *testing.T) {
 	}
 	for _, scenario := range []string{"lost LB response", "attachment unconfirmed", "status patch failure"} {
 		t.Run(scenario, func(t *testing.T) {
-			w, _ := world()
+			w, pip := world()
 			switch scenario {
 			case "lost LB response":
 				w.lbPutErr = context.DeadlineExceeded
@@ -1435,6 +1435,92 @@ func TestServiceUpdaterExistingPublicIP(t *testing.T) {
 			assert.Empty(t, w.deleted)
 			assert.Empty(t, w.created)
 			assert.Equal(t, id, w.frontend())
+
+			w.lbPutErr, w.patchErr, w.skipAttachment = nil, nil, false
+			attachTestPublicIP(pip, name, testConfig())
+			ok, svc, err = w.run(t, raw, false, config())
+			assert.NoError(t, err)
+			assert.True(t, ok)
+			assert.Equal(t, addr, ingressIP(svc))
+			assert.Equal(t, id, w.frontend())
+			assert.Empty(t, w.deleted)
+			assert.Empty(t, w.created)
+		})
+	}
+}
+
+func TestReconcileInboundServiceAfterUncertainCreate(t *testing.T) {
+	const name = "retry-lb"
+	for _, scenario := range []string{"new prefix", "selector after port edit", "BYO after port edit", "retry during lookup"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc := nsgKubeService(name, "20.0.0.0/8")
+			pip := userPIP(PublicIPName(name), "203.0.113.1")
+			pip.Tags = managedResourceTags()
+			pip.Tags[consts.ServiceTagKey] = ptr.To(svc.Namespace + "/" + svc.Name)
+			if scenario == "BYO after port edit" {
+				pip = userPIP("mine", "203.0.113.1")
+				svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "mine"
+			}
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+			m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory, dt.kubeClient = testConfig(), m.factory, fake.NewSimpleClientset(svc)
+			assert.NoError(t, dt.ReconcileInboundService(svc))
+			op := dt.pendingServiceOps[name]
+			worker := NewServiceUpdater(context.Background(), dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
+			defer worker.Stop()
+			dispatch := func() {
+				op.NextRetryAt = time.Time{}
+				worker.processBatch()
+				worker.wg.Wait()
+			}
+
+			lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError())
+			m.pip.EXPECT().Get(gomock.Any(), "rg", *pip.Name, nil).Return(pip, nil).Times(2)
+			lbs.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).Return(nil, context.DeadlineExceeded)
+			dispatch()
+			assert.Equal(t, StateNotStarted, op.State)
+			assert.False(t, op.NextRetryAt.IsZero())
+
+			if scenario == "retry during lookup" {
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).DoAndReturn(
+					func(context.Context, string, string, *string) (*armnetwork.LoadBalancer, error) {
+						dispatch()
+						return nil, notFoundError() // The read predates the second attempt.
+					})
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError())
+				lbs.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).Return(nil, context.DeadlineExceeded)
+			} else {
+				attachTestPublicIP(pip, name, dt.config)
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(servingLB(t, name, *pip.ID, dt.config), nil)
+			}
+			if scenario == "selector after port edit" || scenario == "BYO after port edit" {
+				svc.Spec.Ports[0].Port = 82
+				assert.NoError(t, dt.ReconcileInboundService(svc))
+				assert.Zero(t, op.RetryCount)
+			}
+			accepted := op.Config.InboundConfig
+			svc.Spec.Ports[0].Port = 81
+			svc.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+			if scenario == "new prefix" {
+				svc.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]] = testPrefixID
+			} else {
+				svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "other"
+			}
+			err := dt.ReconcileInboundService(svc)
+			if scenario == "retry during lookup" {
+				assert.ErrorContains(t, err, "changed during Public IP lookup")
+			} else {
+				var rejected *InboundConfigValidationError
+				if assert.ErrorAs(t, err, &rejected) {
+					assert.Equal(t, "ServiceGatewayConfigurationRejected", rejected.Reason)
+				}
+			}
+			assert.Same(t, accepted, op.Config.InboundConfig)
+			assert.Equal(t, "20.0.0.0/8", op.Config.InboundConfig.AllowedIPRanges[0].String())
+			assert.Zero(t, statusWrites(dt.kubeClient.(*fake.Clientset)))
 		})
 	}
 }

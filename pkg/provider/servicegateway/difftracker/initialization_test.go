@@ -2867,14 +2867,128 @@ func TestStartupPublicIPRemembersUnattachedPrefixWithoutPublishingIt(t *testing.
 	assert.Error(t, dt.AddService(NewInboundServiceConfig(name, c)))
 	assert.Nil(t, dt.pendingServiceOps[name])
 	c.PIPPrefixID = ""
-	assert.NoError(t, dt.AddService(NewInboundServiceConfig(name, c)))
+	if !assert.NoError(t, dt.AddService(NewInboundServiceConfig(name, c))) {
+		return
+	}
 	op := dt.pendingServiceOps[name]
+	if !assert.NotNil(t, op) {
+		return
+	}
 	if assert.NotNil(t, op.publicIP) {
 		assert.Empty(t, op.publicIP.address)
 		assert.Equal(t, testPrefixID, op.publicIP.prefixID)
 	}
 	assert.Equal(t, StateNotStarted, op.State)
 	assert.False(t, dt.NRPResources.LoadBalancers.Has(name))
+}
+
+func TestStartupRejectedAllocationStaysRejectedOnResync(t *testing.T) {
+	const name = "partial-lb"
+	for _, scenario := range []string{"no prefix", "different prefix", "unregistered frontend", "unsettled allocation", "conflicting owner", "allocation gone"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc := nsgKubeService(name, "40.0.0.0/8")
+			svc.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]] = testPrefixID
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+			m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory, dt.kubeClient = testConfig(), m.factory, fake.NewSimpleClientset(svc)
+			dt.K8sResources.Services.Insert(name)
+			pip := userPIP(PublicIPName(name), "203.0.113.1")
+			pip.Tags = managedResourceTags()
+			listed := map[string]*armnetwork.LoadBalancer{}
+			switch scenario {
+			case "different prefix":
+				pip.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID + "-other")}
+			case "unregistered frontend":
+				delete(svc.Annotations, consts.ServiceAnnotationPIPPrefixIDDualStack[false])
+				svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "different"
+				attachTestPublicIP(pip, name, dt.config)
+				listed[name] = servingLB(t, name, *pip.ID, dt.config)
+			case "unsettled allocation":
+				pip.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID)}
+				pip.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+			case "conflicting owner":
+				pip.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(testPrefixID)}
+				pip.Tags[consts.ServiceTagKey] = ptr.To("test/another")
+			}
+			services := map[string]*v1.Service{name: svc}
+			dt.startupPublicIPs = dt.startupInboundPublicIPs(context.Background(), services, listed, []*armnetwork.PublicIPAddress{pip})
+			dt.reconcileServices(dt.GetSyncOperations(), services)
+			dt.prepareNICPolicyInitialization(services, listed, nil)
+			dt.startupPublicIPs = nil
+			assert.Nil(t, dt.pendingServiceOps[name])
+			assert.True(t, dt.K8sResources.Services.Has(name))
+			assert.False(t, dt.mayHaveNICPolicies)
+
+			if lb := listed[name]; lb != nil {
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(lb, nil).Times(2)
+			} else {
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError())
+			}
+			if scenario == "allocation gone" {
+				m.pip.EXPECT().Get(gomock.Any(), "rg", *pip.Name, nil).Return(nil, notFoundError())
+				assert.NoError(t, dt.ReconcileInboundService(svc))
+				assert.NotNil(t, dt.pendingServiceOps[name])
+				return
+			}
+			m.pip.EXPECT().Get(gomock.Any(), "rg", *pip.Name, nil).Return(pip, nil)
+			assert.Error(t, dt.ReconcileInboundService(svc))
+			assert.Nil(t, dt.pendingServiceOps[name])
+			assert.False(t, dt.mayHaveNICPolicies)
+			assert.Empty(t, dt.serviceUpdaterTrigger)
+			assert.Zero(t, statusWrites(dt.kubeClient.(*fake.Clientset)))
+
+			if scenario == "unregistered frontend" {
+				delete(svc.Annotations, consts.ServiceAnnotationPIPNameDualStack[false])
+				m.pip.EXPECT().Get(gomock.Any(), "rg", *pip.Name, nil).Return(pip, nil)
+				assert.NoError(t, dt.ReconcileInboundService(svc))
+				op := dt.pendingServiceOps[name]
+				if assert.NotNil(t, op) && assert.NotNil(t, op.publicIP) {
+					assert.Equal(t, StateNotStarted, op.State)
+					assert.Equal(t, *pip.ID, op.publicIP.id)
+				}
+				svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "different"
+				assert.Error(t, dt.ReconcileInboundService(svc))
+			}
+		})
+	}
+}
+
+func TestStartupPrefixEditBeforeFirstDispatch(t *testing.T) {
+	const name = "pending-lb"
+	svc := nsgKubeService(name, "20.0.0.0/8")
+	ctrl := gomock.NewController(t)
+	m := newOutboundMocks(ctrl)
+	lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+	m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+	dt := newTestDiffTracker()
+	dt.config, dt.networkClientFactory = testConfig(), m.factory
+	dt.K8sResources.Services.Insert(name)
+	pip := userPIP(PublicIPName(name), "203.0.113.1")
+	pip.Tags = managedResourceTags()
+	services := map[string]*v1.Service{name: svc}
+	dt.startupPublicIPs = dt.startupInboundPublicIPs(context.Background(), services, nil, []*armnetwork.PublicIPAddress{pip})
+	dt.reconcileServices(dt.GetSyncOperations(), services)
+	dt.startupPublicIPs = nil
+	op := dt.pendingServiceOps[name]
+	if !assert.NotNil(t, op) {
+		return
+	}
+	accepted := op.Config.InboundConfig
+	svc.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]] = testPrefixID
+	svc.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+	lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError()).Times(2)
+	gomock.InOrder(
+		m.pip.EXPECT().Get(gomock.Any(), "rg", *pip.Name, nil).Return(pip, nil),
+		m.pip.EXPECT().Get(gomock.Any(), "rg", *pip.Name, nil).Return(nil, notFoundError()),
+	)
+	assert.Error(t, dt.ReconcileInboundService(svc))
+	assert.Same(t, accepted, op.Config.InboundConfig)
+	assert.NoError(t, dt.ReconcileInboundService(svc), "the prefix can be used if the allocation is gone")
+	assert.Equal(t, testPrefixID, op.Config.InboundConfig.PIPPrefixID)
+	assert.Equal(t, "40.0.0.0/8", op.Config.InboundConfig.AllowedIPRanges[0].String())
 }
 
 func TestRecoverServiceExternalIPs_RetriesUnverifiedFrontend(t *testing.T) {
@@ -5685,12 +5799,16 @@ func TestInitializeFromCluster_CompletesWhenEveryAdditionIsDeclinedByAdmission(t
 	pls.Name, probe.Name = "private-link", "health-probe"
 	pls.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: "true"}
 	probe.Annotations = map[string]string{consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol): "http"}
+	affinity, foreign := newInboundService("affinity"), newInboundService("foreign")
+	affinity.Name, foreign.Name = "affinity", "foreign"
+	affinity.Spec.SessionAffinity = v1.ServiceAffinityClientIP
+	foreign.Spec.LoadBalancerClass = ptr.To("example.com/other")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	select {
-	case r := <-initializeAsync(ctx, clients, internalLBService(), pls, probe):
+	case r := <-initializeAsync(ctx, clients, internalLBService(), pls, probe, affinity, foreign):
 		assert.NoError(t, r.err)
 		if assert.NotNil(t, r.dt) {
 			defer cleanupOnError(r.dt)
@@ -5699,6 +5817,8 @@ func TestInitializeFromCluster_CompletesWhenEveryAdditionIsDeclinedByAdmission(t
 			assert.True(t, r.dt.K8sResources.Services.Has(inboundServiceName("11111111-1111-1111-1111-111111111111")))
 			assert.True(t, r.dt.K8sResources.Services.Has(ServiceName(pls)))
 			assert.True(t, r.dt.K8sResources.Services.Has(ServiceName(probe)))
+			assert.True(t, r.dt.K8sResources.Services.Has(ServiceName(affinity)))
+			assert.False(t, r.dt.K8sResources.Services.Has(ServiceName(foreign)))
 			assert.Empty(t, r.dt.pendingServiceOps)
 			r.dt.mu.Unlock()
 		}

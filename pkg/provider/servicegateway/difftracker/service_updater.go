@@ -313,6 +313,9 @@ func (s *ServiceUpdater) processBatch() {
 				continue
 			}
 			opState.State = StateCreationInProgress
+			if opState.Config.IsInbound {
+				opState.frontendAttempt++
+			}
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config
 			opState.InFlightConfig = &configSnapshot
@@ -800,7 +803,7 @@ func (s *ServiceUpdater) checkInboundIntent(name string, config *InboundConfig, 
 	defer dt.mu.Unlock()
 	if current := dt.pendingServiceOps[name]; current != op || current != nil &&
 		(current.State == StateDeletionPending || current.State == StateDeletionInProgress ||
-			current.InFlightConfig != nil && !current.Config.InboundConfig.samePublicIPSelector(config)) {
+			current.InFlightConfig != nil && current.Config.InboundConfig.changesPublicIPAllocation(config)) {
 		return fmt.Errorf("inbound operation for %q was superseded", name)
 	}
 	return nil

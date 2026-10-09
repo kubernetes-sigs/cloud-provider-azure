@@ -1045,6 +1045,29 @@ func (b *publicIPBinding) managed(serviceName string, cfg Config) bool {
 	return strings.EqualFold(b.id, managedPublicIPID(PublicIPName(serviceName), cfg))
 }
 
+// A detached default can constrain the prefix, but is not evidence of a serving address.
+func detachedPublicIPBinding(serviceName, owner string, pip *armnetwork.PublicIPAddress, cfg Config) *publicIPBinding {
+	name := PublicIPName(serviceName)
+	id := managedPublicIPID(name, cfg)
+	if !ownsPublicIP(pip) || !matchesInboundOwner(pip.Tags, owner, cfg.ClusterName) ||
+		!strings.EqualFold(derefString(pip.Name), name) || !strings.EqualFold(derefString(pip.ID), id) {
+		return nil
+	}
+	p := pip.Properties
+	if p == nil || p.IPConfiguration != nil || p.NatGateway != nil || p.ProvisioningState == nil ||
+		(*p.ProvisioningState != armnetwork.ProvisioningStateSucceeded && *p.ProvisioningState != armnetwork.ProvisioningStateFailed) {
+		return nil
+	}
+	binding := &publicIPBinding{id: id}
+	if p.PublicIPPrefix != nil {
+		binding.prefixID = derefString(p.PublicIPPrefix.ID)
+		if binding.prefixID == "" {
+			return nil
+		}
+	}
+	return binding
+}
+
 func (b *publicIPBinding) validate(serviceName string, c *InboundConfig, cfg Config) error {
 	managed := b.managed(serviceName, cfg)
 	match := managed

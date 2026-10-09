@@ -156,12 +156,8 @@ func (dt *DiffTracker) validatePublicIPLocked(name string, config *InboundConfig
 		}
 		if op.publicIP != nil {
 			binding = op.publicIP
-		} else if op.InFlightConfig != nil {
-			attempt := op.InFlightConfig.InboundConfig
-			if !config.samePublicIPSelector(attempt) || config != nil && config.PIPPrefixID != "" &&
-				(attempt == nil || !strings.EqualFold(config.PIPPrefixID, attempt.PIPPrefixID)) {
-				return fmt.Errorf("waiting for the in-flight Public IP allocation for %q", name)
-			}
+		} else if op.InFlightConfig != nil && config.changesPublicIPAllocation(op.InFlightConfig.InboundConfig) {
+			return fmt.Errorf("waiting for the in-flight Public IP allocation for %q", name)
 		}
 	}
 	if binding != nil {
@@ -183,28 +179,52 @@ func (dt *DiffTracker) validatePublicIPLocked(name string, config *InboundConfig
 	return nil
 }
 
-func (dt *DiffTracker) needsPublicIPReadLocked(op *ServiceOperationState, c *InboundConfig, registered bool) bool {
+func (dt *DiffTracker) needsPublicIPReadLocked(op *ServiceOperationState, config ServiceConfig, registered bool) bool {
+	c := config.InboundConfig
 	if op == nil {
-		return registered && (c.selectsPublicIP() || dt.networkClientFactory != nil)
+		// Startup may have rejected an edit before the existing LB was registered.
+		return (registered || dt.K8sResources.Services.Has(config.ServiceName)) && (c.selectsPublicIP() || dt.networkClientFactory != nil)
 	}
 	if op.publicIP != nil || op.InFlightConfig != nil || op.State == StateDeletionPending || op.State == StateDeletionInProgress {
 		return false
 	}
-	return registered && (c.selectsPublicIP() || op.Config.InboundConfig.selectsPublicIP() || op.LastAppliedConfig == nil && dt.networkClientFactory != nil) ||
-		op.RetryCount != 0 && !c.samePublicIPSelector(op.Config.InboundConfig)
+	if registered {
+		return c.selectsPublicIP() || op.Config.InboundConfig.selectsPublicIP() || op.LastAppliedConfig == nil && dt.networkClientFactory != nil
+	}
+	// A prefix can conflict with an IP allocated before a restart, even before the first dispatch.
+	return (op.frontendAttempt != 0 || c != nil && c.PIPPrefixID != "") && c.changesPublicIPAllocation(op.Config.InboundConfig)
 }
 
-func (dt *DiffTracker) readServingPublicIP(ctx context.Context, config ServiceConfig) (*publicIPBinding, error) {
+func (dt *DiffTracker) readInboundAllocation(ctx context.Context, config ServiceConfig, registered bool) (*publicIPBinding, error) {
 	if dt.networkClientFactory == nil {
 		return nil, fmt.Errorf("cannot verify Public IP for %q without an Azure client", config.ServiceName)
 	}
 	ctx, cancel := context.WithTimeout(ctx, getNRPOperationTimeout())
 	defer cancel()
 	id, _, err := dt.readInboundFrontend(ctx, config.ServiceName, nil)
-	if err != nil || id == nil {
+	if err != nil {
 		return nil, err
 	}
-	return dt.readInboundPublicIP(ctx, config.ServiceName, config.Namespace+"/"+config.Name, id, true)
+	owner := config.Namespace + "/" + config.Name
+	if id != nil {
+		return dt.readInboundPublicIP(ctx, config.ServiceName, owner, id, true)
+	}
+	if registered {
+		return nil, fmt.Errorf("registered service %q has no confirmed load balancer", config.ServiceName)
+	}
+	if config.InboundConfig == nil || config.InboundConfig.PIPPrefixID == "" {
+		return nil, nil
+	}
+	// A failed LB write may have left the managed IP allocated, even without a prefix.
+	pip, err := dt.managedPublicIPForWrite(ctx, PublicIPName(config.ServiceName))
+	if err != nil || pip == nil {
+		return nil, err
+	}
+	binding := detachedPublicIPBinding(config.ServiceName, owner, pip, dt.config)
+	if binding == nil {
+		return nil, fmt.Errorf("cannot confirm the Public IP allocation for %q", config.ServiceName)
+	}
+	return binding, nil
 }
 
 // AddService queues creation and recovers missing inbound operation state.
@@ -500,18 +520,17 @@ func (dt *DiffTracker) updateService(ctx context.Context, config ServiceConfig) 
 		opState, exists := dt.pendingServiceOps[serviceName]
 		existsInNRP := dt.NRPResources.LoadBalancers.Has(serviceName)
 		var observed *publicIPBinding
-		if dt.needsPublicIPReadLocked(opState, config.InboundConfig, existsInNRP) {
+		if dt.needsPublicIPReadLocked(opState, config, existsInNRP) {
 			var previous *InboundConfig
+			var attempt uint64
 			if exists {
 				previous = opState.Config.InboundConfig
+				attempt = opState.frontendAttempt
 			}
 			dt.mu.Unlock()
-			binding, err := dt.readServingPublicIP(ctx, config)
+			binding, err := dt.readInboundAllocation(ctx, config, existsInNRP)
 			if err != nil {
 				return err
-			}
-			if binding == nil && existsInNRP {
-				return fmt.Errorf("registered service %q has no confirmed load balancer", serviceName)
 			}
 			if binding != nil {
 				if err := binding.validate(serviceName, config.InboundConfig, dt.config); err != nil {
@@ -520,8 +539,8 @@ func (dt *DiffTracker) updateService(ctx context.Context, config ServiceConfig) 
 			}
 			dt.mu.Lock()
 			if dt.pendingServiceOps[serviceName] != opState || existsInNRP != dt.NRPResources.LoadBalancers.Has(serviceName) ||
-				exists && (opState.Config.InboundConfig != previous || opState.InFlightConfig != nil || opState.publicIP != nil ||
-					opState.State == StateDeletionPending || opState.State == StateDeletionInProgress) {
+				exists && (opState.Config.InboundConfig != previous || opState.frontendAttempt != attempt ||
+					opState.InFlightConfig != nil || opState.publicIP != nil || opState.State == StateDeletionPending || opState.State == StateDeletionInProgress) {
 				dt.mu.Unlock()
 				return fmt.Errorf("service %q changed during Public IP lookup; retry", serviceName)
 			}
@@ -536,29 +555,31 @@ func (dt *DiffTracker) updateService(ctx context.Context, config ServiceConfig) 
 				return err
 			}
 		}
-		if !exists && !existsInNRP {
+		if !exists && !existsInNRP && observed == nil {
 			createService = true
 			return nil
 		}
 		dt.handleNICPolicyChangeLocked(config)
 		dt.K8sResources.Services.Insert(serviceName)
 
-		if !exists && existsInNRP {
+		if !exists {
 			dt.logger.V(5).Info("Created tracking entry for existing service update", "service", serviceName)
 			opState = &ServiceOperationState{
 				ServiceName:   serviceName,
 				Config:        config,
 				publicIP:      observed,
-				State:         StateCreated,
-				RetryCount:    0,
+				State:         StateNotStarted,
 				LastAttempt:   time.Now().Format(time.RFC3339),
 				CreatedAt:     time.Now(),
 				CorrelationID: uuid.NewString(),
 			}
 			dt.pendingServiceOps[serviceName] = opState
-			// Force an update PUT (we have no LastAppliedConfig to compare against).
-			opState.State = StateUpdateInProgress
-			opState.Config = config
+			if existsInNRP {
+				opState.State = StateUpdateInProgress
+			} else {
+				// Keep the verified binding while creation finishes SGW registration.
+				seedEndpoints = true
+			}
 			triggerUpdater = true
 			return nil
 		}
@@ -660,7 +681,9 @@ func (dt *DiffTracker) updateService(ctx context.Context, config ServiceConfig) 
 	}
 	if seedEndpoints {
 		dt.seedInboundEndpointsFromCache(serviceName)
-		dt.logger.V(5).Info("Buffered service recreate intent during deletion", "service", serviceName)
+		if !triggerUpdater {
+			dt.logger.V(5).Info("Buffered service recreate intent during deletion", "service", serviceName)
+		}
 	}
 	if triggerUpdater {
 		dt.triggerServiceUpdater()
@@ -1127,6 +1150,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 				opState.InFlightConfig = nil
 				opState.LastAppliedConfig = nil
 				opState.publicIP = nil
+				opState.frontendAttempt = 0
 				opState.RetainedBackendPorts = nil
 				opState.NSGPrepared = false
 				opState.RecreateAfterDeletion = false

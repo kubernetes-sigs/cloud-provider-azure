@@ -243,13 +243,7 @@ func InitializeFromCluster(
 	// - For new services: OnServiceCreationComplete will trigger after creation
 	// - For recovered stuck finalizers: pendingPodDeletions need processing
 	hasDeletions := syncOperations.LoadBalancerUpdates.Removals.Len() > 0 || syncOperations.NATGatewayUpdates.Removals.Len() > 0
-	// hasOnlyExistingServices is true when we have NO new services to create.
-	// This covers two cases:
-	//   1. All services already exist in NRP (need location sync for potential updates)
-	//   2. NO services exist at all (no-op, but harmless to trigger)
-	// The key insight: when Additions > 0, OnServiceCreationComplete will trigger the sync,
-	// so we don't need an explicit trigger here. When Additions == 0, no such callback exists.
-	// An addition declined by admission is never dispatched, so no callback follows.
+	// A declined addition is never dispatched; checkInitializationComplete handles it without a callback.
 	hasOnlyExistingServices := syncOperations.LoadBalancerUpdates.Additions.Len() == 0 && syncOperations.NATGatewayUpdates.Additions.Len() == 0
 
 	// Check if we have pending items from recoverStuckFinalizers, and whether NRP already tracks a
@@ -1245,12 +1239,10 @@ func (dt *DiffTracker) startupInboundPublicIPs(ctx context.Context, services map
 	for name, svc := range services {
 		lb := lbs[name]
 		if lb == nil && !dt.NRPResources.LoadBalancers.Has(name) {
-			// A crash after allocation but before the LB write leaves no serving address.
 			id := managedPublicIPID(PublicIPName(name), dt.config)
 			pip := byID[strings.ToLower(id)]
-			if ownsPublicIP(pip) && matchesInboundOwner(pip.Tags, svc.Namespace+"/"+svc.Name, dt.config.ClusterName) &&
-				pip.Properties != nil && pip.Properties.PublicIPPrefix != nil && pip.Properties.IPConfiguration == nil && pip.Properties.NatGateway == nil {
-				bindings[name] = &publicIPBinding{id: id, prefixID: derefString(pip.Properties.PublicIPPrefix.ID)}
+			if pip != nil && (publicIPPrefixID(svc) != "" || pip.Properties != nil && pip.Properties.PublicIPPrefix != nil) {
+				bindings[name] = detachedPublicIPBinding(name, svc.Namespace+"/"+svc.Name, pip, dt.config)
 			}
 			continue
 		}

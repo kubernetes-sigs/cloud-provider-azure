@@ -178,6 +178,12 @@ func (c *InboundConfig) samePublicIPSelector(other *InboundConfig) bool {
 		strings.EqualFold(c.PIPResourceGroup, other.PIPResourceGroup)
 }
 
+// Omitting a prefix retains the allocation; specifying a different one requires verification.
+func (c *InboundConfig) changesPublicIPAllocation(previous *InboundConfig) bool {
+	return !c.samePublicIPSelector(previous) || c != nil && c.PIPPrefixID != "" &&
+		(previous == nil || !strings.EqualFold(c.PIPPrefixID, previous.PIPPrefixID))
+}
+
 func (c *InboundConfig) requestsPublicIPChanges() bool {
 	return c != nil && (c.PIPTags != nil || c.DNSLabel != nil || c.IPTags != nil || c.PIPPrefixID != "")
 }
@@ -399,6 +405,8 @@ type ServiceOperationState struct {
 	LastAppliedConfig *ServiceConfig
 	// The observed allocation outlives edits to the Service's selectors and prefix.
 	publicIP *publicIPBinding
+	// Unlike RetryCount, this changes on dispatch and survives edits that reset backoff.
+	frontendAttempt uint64
 	// NSGPrepared permits a protected LB update for the current accepted configuration.
 	NSGPrepared bool
 	// RetainedBackendPorts covers recovered and retired-attempt ports, not a confirmed LB configuration.

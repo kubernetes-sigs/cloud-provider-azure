@@ -106,6 +106,10 @@ one `UnsupportedAnnotations` warning listing the keys to remove. For example,
 Before accepting ports or sources, SGW checks the Service's Public IP selector
 against the binding on its operation. A different IP, resource group or prefix
 rejects the whole edit; endpoint changes still use the accepted configuration.
+After an uncertain create, a changed selector or new prefix requires a live
+check if no binding is known. Each inbound create dispatch advances
+`frontendAttempt` on the operation. A read that overlaps a newer attempt cannot
+authorize a policy change, even if a port edit reset the retry count.
 Private Link creation and global or per-port LB health probes also reject the
 whole edit at startup and runtime. Use pod readiness probes for backend readiness.
 An explicit name or address requires an existing IP. Only the generated,
@@ -122,8 +126,11 @@ Deletion retains a discovered reference on the operation so a retry after the
 LB disappears cannot fall back to cleaning up the generated IP.
 Startup matches each settled frontend to its Public IP by full network-subscription
 ARM ID. It reuses the listed resources and reads out-of-group IPs by ID. Status
-and NIC policy recovery use the same observation. A detached default can preserve
-its prefix but cannot establish ingress. Rejected updates recover serving ports
+and NIC policy recovery use the same observation. An LB 404 does not prove
+the generated IP is absent. An existing detached IP, even one without a prefix,
+cannot take a new prefix or establish ingress. If startup kept a Service in
+desired state without an operation, resync verifies the frontend again before
+accepting the request. Rejected updates recover serving ports
 and prior policy from the LB, published addresses and observed NIC rules, not
 from the rejected Service spec.
 
