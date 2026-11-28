@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -1049,7 +1050,7 @@ func TestGetNodeCIDRMasksByProviderIDVmssFlex(t *testing.T) {
 }
 
 func TestEnsureHostInPoolVmssFlex(t *testing.T) {
-
+	nicNotFound := &azcore.ResponseError{StatusCode: http.StatusNotFound}
 	testCases := []struct {
 		description                    string
 		nodeName                       types.NodeName
@@ -1078,7 +1079,7 @@ func TestEnsureHostInPoolVmssFlex(t *testing.T) {
 			testVMListWithoutInstanceView:  testVMListWithoutInstanceView,
 			testVMListWithOnlyInstanceView: testVMListWithOnlyInstanceView,
 			vmListErr:                      nil,
-			nic:                            testNic1,
+			nic:                            generateTestNic("testvm1-nic", false, to.Ptr(armnetwork.ProvisioningStateSucceeded), "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/testvm1"),
 			nicGetErr:                      nil,
 			expectedNodeResourceGroup:      "rg",
 			expectedVMSetName:              "vmssflex1",
@@ -1135,6 +1136,22 @@ func TestEnsureHostInPoolVmssFlex(t *testing.T) {
 			expectedVMSetName:              "",
 			expectedNodeName:               "",
 			expectedErr:                    fmt.Errorf("failed to get nic for node: vmssflex1000001"),
+		},
+		{
+			description:                    "EnsureHostInPool should return the 404 from the primary NIC lookup",
+			nodeName:                       "vmssflex1000001",
+			service:                        &v1.Service{},
+			vmSetNameOfLB:                  "",
+			backendPoolID:                  "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lb-internal/backendAddressPools/backendpool-1",
+			isStandardLB:                   true,
+			testVMListWithoutInstanceView:  testVMListWithoutInstanceView,
+			testVMListWithOnlyInstanceView: testVMListWithOnlyInstanceView,
+			vmListErr:                      nil,
+			nicGetErr:                      nicNotFound,
+			expectedNodeResourceGroup:      "",
+			expectedVMSetName:              "",
+			expectedNodeName:               "",
+			expectedErr:                    nicNotFound,
 		},
 		{
 			description:                    "EnsureHostInPool should return error if the nic update fails",
@@ -1236,7 +1253,15 @@ func TestEnsureHostInPoolVmssFlex(t *testing.T) {
 			assert.Equal(t, tc.expectedVMSetName, vmSetName, tc.description)
 			assert.Equal(t, tc.expectedNodeName, nodeName, tc.description)
 			if tc.expectedErr != nil {
-				assert.Contains(t, err.Error(), tc.expectedErr.Error(), tc.description)
+				assert.ErrorContains(t, err, tc.expectedErr.Error(), tc.description)
+			} else {
+				assert.NoError(t, err, tc.description)
+			}
+			if tc.nicGetErr != nil {
+				assert.ErrorIs(t, err, tc.nicGetErr)
+			}
+			if tc.nicPutErr != nil {
+				assert.ErrorIs(t, err, tc.nicPutErr)
 			}
 		})
 	}
@@ -1778,7 +1803,11 @@ func TestEnsureBackendPoolDeletedFromNodeVmssFlex(t *testing.T) {
 				mockInterfacesClient.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), *nic.Name, gomock.Any()).Return(nil, tc.nicPutErr).Times(tc.expectedPutNICTimes)
 			}
 
-			updated, err := fs.ensureBackendPoolDeletedFromNode(context.TODO(), tc.vmssFlexVMNameMap, []string{tc.backendPoolID})
+			nicsByNodeName := make(map[string]flexNICRef)
+			for nodeName, nicName := range tc.vmssFlexVMNameMap {
+				nicsByNodeName[nodeName] = flexNICRef{ResourceGroup: fs.ResourceGroup, Name: nicName}
+			}
+			updated, err := fs.ensureBackendPoolDeletedFromNode(context.TODO(), nicsByNodeName, []string{tc.backendPoolID})
 
 			if tc.expectedErr != nil {
 				assert.Contains(t, err.Error(), tc.expectedErr.Error())
@@ -1793,7 +1822,7 @@ func TestEnsureBackendPoolDeletedFromNodeVmssFlex(t *testing.T) {
 }
 
 func TestEnsureBackendPoolDeletedVmssFlex(t *testing.T) {
-
+	nicNotFound := &azcore.ResponseError{StatusCode: http.StatusNotFound}
 	testCases := []struct {
 		description         string
 		service             *v1.Service
@@ -1859,6 +1888,19 @@ func TestEnsureBackendPoolDeletedVmssFlex(t *testing.T) {
 			nicPutErr:                      &azcore.ResponseError{ErrorCode: "failed to update nic"},
 			expectedErr:                    fmt.Errorf("failed to update nic"),
 		},
+		{
+			description:                    "EnsureBackendPoolDeleted should return the 404 from the NIC update",
+			service:                        &v1.Service{},
+			vmSetName:                      "vmssflex1",
+			backendPoolID:                  testBackendPoolID0,
+			backendAddressPools:            testBackendPools,
+			isStandardLB:                   true,
+			testVMListWithoutInstanceView:  testVMListWithoutInstanceView,
+			testVMListWithOnlyInstanceView: testVMListWithOnlyInstanceView,
+			nic:                            generateTestNic("testvm1-nic", false, to.Ptr(armnetwork.ProvisioningStateSucceeded), "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/testvm1"),
+			nicPutErr:                      nicNotFound,
+			expectedErr:                    nicNotFound,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1891,11 +1933,147 @@ func TestEnsureBackendPoolDeletedVmssFlex(t *testing.T) {
 			_, err = fs.EnsureBackendPoolDeleted(context.TODO(), tc.service, []string{tc.backendPoolID}, tc.vmSetName, tc.backendAddressPools, tc.deleteFromVMSet)
 
 			if tc.expectedErr != nil {
-				assert.Contains(t, err.Error(), tc.expectedErr.Error(), tc.description)
+				assert.ErrorContains(t, err, tc.expectedErr.Error(), tc.description)
 			} else {
 				assert.NoError(t, err, tc.description)
 			}
-
+			if tc.nicPutErr != nil {
+				assert.ErrorIs(t, err, tc.nicPutErr)
+			}
 		})
 	}
+
+	t.Run("NIC lookups before removing backend pool references", func(t *testing.T) {
+		const networkPrefix = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/"
+		const outboundPoolID = networkPrefix + "loadBalancers/lb/backendAddressPools/aksOutboundBackendPool"
+		type nicLookup struct {
+			name               string
+			vmID               string
+			backendPoolIDs     []string
+			getBeforeUpdateErr error
+		}
+		forbidden := &azcore.ResponseError{StatusCode: http.StatusForbidden}
+		detachedNIC := nicLookup{name: "testvm1-nic", backendPoolIDs: []string{testBackendPoolID0}}
+		attachedNIC := nicLookup{name: "testvm2-nic", vmID: testVM2Spec.VMID, backendPoolIDs: []string{testBackendPoolID0, outboundPoolID}}
+		nicNotFoundBeforeUpdate := nicLookup{name: "testvm1-nic", vmID: testVM1Spec.VMID, backendPoolIDs: []string{testBackendPoolID0}, getBeforeUpdateErr: nicNotFound}
+		for _, tc := range []struct {
+			description       string
+			nics              []nicLookup
+			expectedNICWrites map[string][]string // NIC name to remaining backend pool IDs
+			expectedErr       error
+		}{
+			{
+				description:       "NIC has no VM: skip it and remove the Service pool reference only from the attached NIC",
+				nics:              []nicLookup{detachedNIC, attachedNIC},
+				expectedNICWrites: map[string][]string{attachedNIC.name: {outboundPoolID}},
+			},
+			{
+				description: "NIC lookup returns 404 after its VM is identified: succeed without updating the NIC",
+				nics:        []nicLookup{nicNotFoundBeforeUpdate},
+			},
+			{
+				description:       "second GET returns 404 for one NIC: remove the Service pool reference from the other NIC and keep its outbound reference",
+				nics:              []nicLookup{nicNotFoundBeforeUpdate, attachedNIC},
+				expectedNICWrites: map[string][]string{attachedNIC.name: {outboundPoolID}},
+			},
+			{
+				description: "NIC lookup returns 403 after its VM is identified: return the permission error without updating the NIC",
+				nics:        []nicLookup{{name: "testvm1-nic", vmID: testVM1Spec.VMID, backendPoolIDs: []string{testBackendPoolID0}, getBeforeUpdateErr: forbidden}},
+				expectedErr: forbidden,
+			},
+		} {
+			t.Run(tc.description, func(t *testing.T) {
+				fs, err := NewTestFlexScaleSet(gomock.NewController(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				fs.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+				for _, vm := range []VmssFlexTestVMSpec{testVM1Spec, testVM2Spec} {
+					fs.vmssFlexVMNameToNodeName.Store(vm.VMName, vm.ComputerName)
+					fs.vmssFlexVMNameToVmssID.Store(vm.ComputerName, vm.VmssFlexID)
+				}
+
+				nicClient := fs.ComputeClientFactory.GetInterfaceClient().(*mock_interfaceclient.MockInterface)
+				var ipConfigIDs []string
+				for _, lookup := range tc.nics {
+					nicID := networkPrefix + "networkInterfaces/" + lookup.name
+					ipConfigIDs = append(ipConfigIDs, nicID+"/ipConfigurations/pipConfig")
+					nic := buildDefaultTestInterface(true, lookup.backendPoolIDs)
+					nic.ID, nic.Name = ptr.To(nicID), ptr.To(lookup.name)
+					if lookup.vmID != "" {
+						nic.Properties.VirtualMachine = &armnetwork.SubResource{ID: ptr.To(lookup.vmID)}
+					}
+
+					getToIdentifyVM := nicClient.EXPECT().Get(gomock.Any(), fs.ResourceGroup, lookup.name, nil).Return(nic, nil)
+					if lookup.vmID == "" {
+						continue
+					}
+					getBeforeUpdate := nicClient.EXPECT().Get(gomock.Any(), fs.ResourceGroup, lookup.name, nil)
+					if lookup.getBeforeUpdateErr != nil {
+						getBeforeUpdate.Return(nil, lookup.getBeforeUpdateErr)
+					} else {
+						getBeforeUpdate.Return(nic, nil)
+					}
+					gomock.InOrder(getToIdentifyVM, getBeforeUpdate)
+				}
+				for name, wantPools := range tc.expectedNICWrites {
+					nicClient.EXPECT().CreateOrUpdate(gomock.Any(), fs.ResourceGroup, name, gomock.Any()).
+						DoAndReturn(func(_ context.Context, _, _ string, nic armnetwork.Interface) (*armnetwork.Interface, error) {
+							var poolIDs []string
+							for _, pool := range nic.Properties.IPConfigurations[0].Properties.LoadBalancerBackendAddressPools {
+								poolIDs = append(poolIDs, *pool.ID)
+							}
+							assert.ElementsMatch(t, wantPools, poolIDs)
+							return &nic, nil
+						})
+				}
+
+				lb := buildDefaultTestLB(testClusterName, ipConfigIDs)
+				lb.Properties.BackendAddressPools[0].ID = ptr.To(testBackendPoolID0)
+				updated, err := fs.EnsureBackendPoolDeleted(t.Context(), &v1.Service{}, []string{testBackendPoolID0}, "vmssflex1", lb.Properties.BackendAddressPools, false)
+				assert.ErrorIs(t, err, tc.expectedErr)
+				assert.Equal(t, len(tc.expectedNICWrites) > 0, updated)
+			})
+		}
+
+		t.Run("Service pool cleanup reads and updates each NIC by resource group and name", func(t *testing.T) {
+			fs, err := NewTestFlexScaleSet(gomock.NewController(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			nicClient := fs.ComputeClientFactory.GetInterfaceClient().(*mock_interfaceclient.MockInterface)
+			const nicName = "worker-nic"
+			var ipConfigIDs []string
+			for _, nicSpec := range []struct {
+				resourceGroup    string
+				vm               VmssFlexTestVMSpec
+				remainingPoolIDs []string
+			}{
+				{resourceGroup: "other-nic-rg", vm: testVM1Spec, remainingPoolIDs: []string{outboundPoolID}},
+				{resourceGroup: fs.ResourceGroup, vm: testVM2Spec},
+			} {
+				fs.vmssFlexVMNameToNodeName.Store(nicSpec.vm.VMName, nicSpec.vm.ComputerName)
+				fs.vmssFlexVMNameToVmssID.Store(nicSpec.vm.ComputerName, nicSpec.vm.VmssFlexID)
+				nicID := getNetworkInterfaceID("sub", nicSpec.resourceGroup, nicName)
+				ipConfigIDs = append(ipConfigIDs, getPrimaryIPConfigID(nicID))
+				nicWithPools := func(poolIDs []string) *armnetwork.Interface {
+					nic := buildDefaultTestInterface(true, poolIDs)
+					nic.ID, nic.Name = ptr.To(nicID), ptr.To(nicName)
+					nic.Properties.VirtualMachine = &armnetwork.SubResource{ID: ptr.To(nicSpec.vm.VMID)}
+					return nic
+				}
+				before := nicWithPools(append([]string{testBackendPoolID0}, nicSpec.remainingPoolIDs...))
+				after := nicWithPools(nicSpec.remainingPoolIDs)
+				get := nicClient.EXPECT().Get(gomock.Any(), nicSpec.resourceGroup, nicName, nil).Return(before, nil).Times(2)
+				nicClient.EXPECT().CreateOrUpdate(gomock.Any(), nicSpec.resourceGroup, nicName, *after).After(get).Return(nil, nil)
+			}
+
+			lb := buildDefaultTestLB(testClusterName, ipConfigIDs)
+			lb.Properties.BackendAddressPools[0].ID = ptr.To(testBackendPoolID0)
+			updated, err := fs.EnsureBackendPoolDeleted(t.Context(), &v1.Service{}, []string{testBackendPoolID0}, "vmssflex1", lb.Properties.BackendAddressPools, false)
+			assert.NoError(t, err)
+			assert.True(t, updated)
+		})
+	})
 }

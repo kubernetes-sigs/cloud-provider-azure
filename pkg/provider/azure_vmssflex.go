@@ -61,6 +61,11 @@ type FlexScaleSet struct {
 	lockMap *lockmap.LockMap
 }
 
+type flexNICRef struct {
+	ResourceGroup string
+	Name          string
+}
+
 // RefreshCaches invalidates and renew all related caches.
 func (fs *FlexScaleSet) RefreshCaches() error {
 	logger := log.Background().WithName("fs.RefreshCaches")
@@ -396,31 +401,31 @@ func (fs *FlexScaleSet) GetNodeNameByIPConfigurationID(ctx context.Context, ipCo
 	return nodeName, strings.ToLower(vmssFlexName), nil
 }
 
-func (fs *FlexScaleSet) getNodeInformationByIPConfigurationID(ctx context.Context, ipConfigurationID string) (string, string, string, error) {
+func (fs *FlexScaleSet) getNodeInformationByIPConfigurationID(ctx context.Context, ipConfigurationID string) (string, string, flexNICRef, error) {
 	logger := log.FromContextOrBackground(ctx).WithName("getNodeInformationByIPConfigurationID")
 	nicResourceGroup, nicName, err := getResourceGroupAndNameFromNICID(ipConfigurationID)
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to get resource group and name from ip config ID %s: %w", ipConfigurationID, err)
+		return "", "", flexNICRef{}, fmt.Errorf("failed to get resource group and name from ip config ID %s: %w", ipConfigurationID, err)
 	}
 
 	// get vmName by nic name
 	vmName, err := fs.GetVMNameByIPConfigurationName(ctx, nicResourceGroup, nicName)
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to get vm name of ip config ID %s: %w", ipConfigurationID, err)
+		return "", "", flexNICRef{}, fmt.Errorf("failed to get vm name of ip config ID %s: %w", ipConfigurationID, err)
 	}
 
 	nodeName, err := fs.getNodeNameByVMName(ctx, vmName)
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to map VM Name to NodeName: VM Name %s: %w", vmName, err)
+		return "", "", flexNICRef{}, fmt.Errorf("failed to map VM Name to NodeName: VM Name %s: %w", vmName, err)
 	}
 
 	vmssFlexName, err := fs.getNodeVmssFlexName(ctx, nodeName)
 	if err != nil {
 		logger.Error(err, "Unable to get the vmss flex name by node name", "vmName", vmName)
-		return "", "", "", err
+		return "", "", flexNICRef{}, err
 	}
 
-	return nodeName, strings.ToLower(vmssFlexName), nicName, nil
+	return nodeName, strings.ToLower(vmssFlexName), flexNICRef{ResourceGroup: nicResourceGroup, Name: nicName}, nil
 }
 
 // GetNodeCIDRMaskByProviderID returns the node CIDR subnet mask by provider ID.
@@ -911,11 +916,11 @@ func (fs *FlexScaleSet) EnsureBackendPoolDeleted(ctx context.Context, service *v
 		}
 	}
 
-	vmssFlexVMNameMap := make(map[string]string)
+	nicsByNodeName := make(map[string]flexNICRef)
 	allErrs := make([]error, 0)
 	for i := range ipConfigurationIDs {
 		ipConfigurationID := ipConfigurationIDs[i]
-		nodeName, vmssFlexName, nicName, err := fs.getNodeInformationByIPConfigurationID(ctx, ipConfigurationID)
+		nodeName, vmssFlexName, nicRef, err := fs.getNodeInformationByIPConfigurationID(ctx, ipConfigurationID)
 		if err != nil {
 			continue
 		}
@@ -929,10 +934,10 @@ func (fs *FlexScaleSet) EnsureBackendPoolDeleted(ctx context.Context, service *v
 		// only vmsses in the resource group same as it's in azure config are included
 		if strings.EqualFold(resourceGroupName, fs.ResourceGroup) {
 			if fs.UseStandardLoadBalancer() {
-				vmssFlexVMNameMap[nodeName] = nicName
+				nicsByNodeName[nodeName] = nicRef
 			} else {
 				if strings.EqualFold(vmssFlexName, vmSetName) {
-					vmssFlexVMNameMap[nodeName] = nicName
+					nicsByNodeName[nodeName] = nicRef
 				} else {
 					// Only remove nodes belonging to specified vmSet.
 					continue
@@ -950,8 +955,8 @@ func (fs *FlexScaleSet) EnsureBackendPoolDeleted(ctx context.Context, service *v
 	}
 
 	logger.V(2).Info("Ensure backendPoolIDs deleted from the VMSS VMs", "backendPoolIDs", backendPoolIDs)
-	logger.V(2).Info("go into fs.ensureBackendPoolDeletedFromNode", "vmssFlexVMNameMap", vmssFlexVMNameMap, "size", len(vmssFlexVMNameMap))
-	nicUpdated, err := fs.ensureBackendPoolDeletedFromNode(ctx, vmssFlexVMNameMap, backendPoolIDs)
+	logger.V(2).Info("go into fs.ensureBackendPoolDeletedFromNode", "nicsByNodeName", nicsByNodeName, "size", len(nicsByNodeName))
+	nicUpdated, err := fs.ensureBackendPoolDeletedFromNode(ctx, nicsByNodeName, backendPoolIDs)
 	logger.V(2).Info("exit from fs.ensureBackendPoolDeletedFromNode")
 	if err != nil {
 		allErrs = append(allErrs, err)
@@ -965,19 +970,25 @@ func (fs *FlexScaleSet) EnsureBackendPoolDeleted(ctx context.Context, service *v
 	return nicUpdated, nil
 }
 
-func (fs *FlexScaleSet) ensureBackendPoolDeletedFromNode(ctx context.Context, vmssFlexVMNameMap map[string]string, backendPoolIDs []string) (bool, error) {
+func (fs *FlexScaleSet) ensureBackendPoolDeletedFromNode(ctx context.Context, nicsByNodeName map[string]flexNICRef, backendPoolIDs []string) (bool, error) {
 	logger := log.FromContextOrBackground(ctx).WithName("ensureBackendPoolDeletedFromNode")
 	nicUpdaters := make([]func() error, 0)
 	allErrs := make([]error, 0)
-	nics := map[string]*armnetwork.Interface{} // nicName -> nic
-	for nodeName, nicName := range vmssFlexVMNameMap {
-		if _, ok := nics[nicName]; ok {
+	nics := map[flexNICRef]*armnetwork.Interface{}
+	for nodeName, nicRef := range nicsByNodeName {
+		key := flexNICRef{ResourceGroup: strings.ToLower(nicRef.ResourceGroup), Name: strings.ToLower(nicRef.Name)}
+		if _, ok := nics[key]; ok {
 			continue
 		}
 
-		nic, rerr := fs.ComputeClientFactory.GetInterfaceClient().Get(ctx, fs.ResourceGroup, nicName, nil)
+		nic, rerr := fs.ComputeClientFactory.GetInterfaceClient().Get(ctx, nicRef.ResourceGroup, nicRef.Name, nil)
 		if rerr != nil {
-			return false, fmt.Errorf("ensureBackendPoolDeletedFromNode: failed to get interface of name %s: %w", nicName, rerr)
+			rerr = wrapNICNotFound(rerr)
+			if errors.Is(rerr, errNICNotFound) {
+				logger.V(2).Info("Skipped backend IP configuration because its NIC was not found", "nodeName", nodeName, "resourceGroup", nicRef.ResourceGroup, "nicName", nicRef.Name)
+				continue
+			}
+			return false, fmt.Errorf("ensureBackendPoolDeletedFromNode: failed to get interface of name %s in resource group %s: %w", nicRef.Name, nicRef.ResourceGroup, rerr)
 		}
 
 		if *nic.Properties.ProvisioningState == consts.NicFailedState {
@@ -986,13 +997,11 @@ func (fs *FlexScaleSet) ensureBackendPoolDeletedFromNode(ctx context.Context, vm
 		}
 
 		if nic.Properties != nil && nic.Properties.IPConfigurations != nil {
-			nicName := ptr.Deref(nic.Name, "")
-			nics[nicName] = nic
+			nics[key] = nic
 		}
 	}
 	var nicUpdated atomic.Bool
-	for _, nic := range nics {
-		nic := nic
+	for nicRef, nic := range nics {
 		newIPConfigs := nic.Properties.IPConfigurations
 		for j, ipConf := range newIPConfigs {
 			if !ptr.Deref(ipConf.Properties.Primary, false) {
@@ -1015,10 +1024,10 @@ func (fs *FlexScaleSet) ensureBackendPoolDeletedFromNode(ctx context.Context, vm
 		nic.Properties.IPConfigurations = newIPConfigs
 
 		nicUpdaters = append(nicUpdaters, func() error {
-			logger.V(2).Info("begins to CreateOrUpdate for NIC with backendPoolIDs", "resourceGroup", fs.ResourceGroup, "nicName", ptr.Deref(nic.Name, ""), "backendPoolIDs", backendPoolIDs)
-			_, rerr := fs.updateInterface(ctx, nic)
+			logger.V(2).Info("begins to CreateOrUpdate for NIC with backendPoolIDs", "resourceGroup", nicRef.ResourceGroup, "nicName", nicRef.Name, "backendPoolIDs", backendPoolIDs)
+			_, rerr := fs.updateInterfaceInResourceGroup(ctx, nicRef.ResourceGroup, nic)
 			if rerr != nil {
-				logger.Error(rerr, "CreateOrUpdate NIC failed", "resourceGroup", fs.ResourceGroup, "nicName", ptr.Deref(nic.Name, ""))
+				logger.Error(rerr, "CreateOrUpdate NIC failed", "resourceGroup", nicRef.ResourceGroup, "nicName", nicRef.Name)
 				return rerr
 			}
 			nicUpdated.Store(true)

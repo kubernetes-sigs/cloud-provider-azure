@@ -20,11 +20,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 
 	"go.uber.org/mock/gomock"
@@ -36,9 +42,15 @@ import (
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient/mock_interfaceclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachineclient/mock_virtualmachineclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachinescalesetclient/mock_virtualmachinescalesetclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachinescalesetvmclient/mock_virtualmachinescalesetvmclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
+	"sigs.k8s.io/cloud-provider-azure/pkg/log"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
+	"sigs.k8s.io/cloud-provider-azure/pkg/util/deepcopy"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
 )
 
@@ -543,33 +555,390 @@ func TestReconcileBackendPoolsNodeIPConfigRemoveIPConfig(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	const (
+		excludedNodeName          = "k8s-agentpool1-00000000"
+		nonExcludedNodeName       = "k8s-agentpool2-00000000"
+		nicIDPrefix               = "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/"
+		excludedIPConfigID        = nicIDPrefix + excludedNodeName + "-nic-1/ipConfigurations/ipconfig1"
+		detachedNICIPConfigID     = nicIDPrefix + "detached/ipConfigurations/ipconfig1"
+		nonExcludedNodeIPConfigID = nicIDPrefix + nonExcludedNodeName + "-nic-1/ipConfigurations/ipconfig1"
+		missingVMIPConfigID       = nicIDPrefix + "k8s-agentpool3-00000000-nic-1/ipConfigurations/ipconfig1"
+		missingNICIPConfigID      = nicIDPrefix + "missing/ipConfigurations/ipconfig1"
+	)
 	lb := buildDefaultTestLB(testClusterName, []string{
-		"/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool1-00000000-nic-1/ipConfigurations/ipconfig1",
-		"/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool2-00000000-nic-1/ipConfigurations/ipconfig1",
-		"/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool3-00000000-nic-1/ipConfigurations/ipconfig1",
+		excludedIPConfigID, detachedNICIPConfigID, nonExcludedNodeIPConfigID, missingVMIPConfigID, missingNICIPConfigID,
 	})
 
 	mockVMSet := NewMockVMSet(ctrl)
-	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool1-00000000-nic-1/ipConfigurations/ipconfig1").Return("k8s-agentpool1-00000000", "", nil)
-	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool2-00000000-nic-1/ipConfigurations/ipconfig1").Return("k8s-agentpool2-00000000", "", nil)
-	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool3-00000000-nic-1/ipConfigurations/ipconfig1").Return("", "", cloudprovider.InstanceNotFound)
-	mockVMSet.EXPECT().EnsureBackendPoolDeleted(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil)
-	mockVMSet.EXPECT().GetPrimaryVMSetName().Return("k8s-agentpool1-00000000").Times(2)
+	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), excludedIPConfigID).Return(excludedNodeName, "", nil)
+	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), detachedNICIPConfigID).Return("", "", fmt.Errorf("lookup: %w", errNICNotAttachedToVM))
+	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), nonExcludedNodeIPConfigID).Return(nonExcludedNodeName, "", nil)
+	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), missingVMIPConfigID).Return("", "", fmt.Errorf("VM lookup: %w", cloudprovider.InstanceNotFound))
+	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), missingNICIPConfigID).Return("", "", fmt.Errorf("NIC lookup: %w", errNICNotFound))
+	mockVMSet.EXPECT().GetPrimaryVMSetName().Return("k8s-agentpool1-00000000")
 
 	az := GetTestCloud(ctrl)
 	az.VMSet = mockVMSet
 	az.nodeInformerSynced = func() bool { return true }
-	az.excludeLoadBalancerNodes = utilsets.NewString("k8s-agentpool1-00000000")
+	az.excludeLoadBalancerNodes = utilsets.NewString(excludedNodeName)
+	backendPoolID := az.getBackendPoolID(testClusterName, testClusterName)
+	wantPools := []*armnetwork.BackendAddressPool{{
+		ID: ptr.To(backendPoolID),
+		Properties: &armnetwork.BackendAddressPoolPropertiesFormat{
+			BackendIPConfigurations: []*armnetwork.InterfaceIPConfiguration{
+				{ID: ptr.To(missingVMIPConfigID)},
+				{ID: ptr.To(excludedIPConfigID)},
+			},
+		},
+	}}
+	mockVMSet.EXPECT().EnsureBackendPoolDeleted(gomock.Any(), gomock.Any(), []string{backendPoolID}, gomock.Any(), wantPools, false).Return(false, nil)
 
 	bc := newBackendPoolTypeNodeIPConfig(az)
 	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
-	_, _, updatedLB, err := bc.ReconcileBackendPools(context.TODO(), testClusterName, &svc, &lb)
+	var logs strings.Builder
+	ctx := log.NewContext(t.Context(), funcr.New(func(_, message string) { fmt.Fprintln(&logs, message) }, funcr.Options{Verbosity: 2}))
+	_, _, updatedLB, err := bc.ReconcileBackendPools(ctx, testClusterName, &svc, &lb)
 	assert.NoError(t, err)
 	assert.Equal(t, lb, *updatedLB)
+	assert.Regexp(t, "vm not found for ipConfID.*"+missingVMIPConfigID, logs.String())
+	assert.Regexp(t, "Skipped backend IP configuration because its NIC was not found.*"+missingNICIPConfigID, logs.String())
+	assert.Regexp(t, "Skipped backend IP configuration because its NIC is not attached to a VM.*"+detachedNICIPConfigID, logs.String())
+}
 
-	mockVMSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/k8s-agentpool1-00000000-nic-1/ipConfigurations/ipconfig1").Return("k8s-agentpool1-00000000", "", errors.New("error"))
-	_, _, _, err = bc.ReconcileBackendPools(context.TODO(), testClusterName, &svc, &lb)
-	assert.Equal(t, "error", err.Error())
+func TestReconcileBackendPoolsNodeIPConfigCleanup(t *testing.T) {
+	const (
+		excludedNodeName      = "excluded-node"
+		excludedIPConfigID    = "excluded"
+		excludedIPv6ConfigID  = "excluded-ipv6"
+		eligibleIPv4ConfigID  = "other-eligible-worker-ipv4"
+		missingVMIPConfigID   = "missing-vm"
+		detachedNICIPConfigID = "detached-nic"
+		missingNICIPConfigID  = "missing-nic"
+		noNodeNameIPConfigID  = "no-node-name"
+		lookupErrorIPConfigID = "lookup-error"
+		cacheErrorIPConfigID  = "cache-error"
+	)
+	type pool struct {
+		name        string
+		ipConfigIDs []string
+	}
+	poolProperties := func(ids []string) *armnetwork.BackendAddressPoolPropertiesFormat {
+		props := &armnetwork.BackendAddressPoolPropertiesFormat{}
+		for _, id := range ids {
+			props.BackendIPConfigurations = append(props.BackendIPConfigurations, &armnetwork.InterfaceIPConfiguration{ID: ptr.To(id)})
+		}
+		return props
+	}
+	lookupErr := errors.New("error")
+	cacheErr := errors.New("VM cache lookup failed")
+	nodeLookupByIPConfigID := map[string]struct {
+		nodeName string
+		err      error
+	}{
+		excludedIPConfigID:    {nodeName: excludedNodeName},
+		excludedIPv6ConfigID:  {nodeName: excludedNodeName},
+		eligibleIPv4ConfigID:  {nodeName: "other-eligible-worker"},
+		missingVMIPConfigID:   {err: cloudprovider.InstanceNotFound},
+		detachedNICIPConfigID: {err: errNICNotAttachedToVM},
+		missingNICIPConfigID:  {err: errNICNotFound},
+		noNodeNameIPConfigID:  {},
+		lookupErrorIPConfigID: {nodeName: "k8s-agentpool1-00000000", err: lookupErr},
+		cacheErrorIPConfigID:  {err: cacheErr},
+	}
+	ipv4Service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	dualStackService := getTestServiceDualStack("test", v1.ProtocolTCP, nil, 80)
+	ipv4Pool := pool{name: testClusterName, ipConfigIDs: []string{excludedIPConfigID}}
+	ipv6Pool := pool{name: getBackendPoolName(testClusterName, consts.IPVersionIPv6), ipConfigIDs: []string{detachedNICIPConfigID, missingNICIPConfigID}}
+
+	for _, tc := range []struct {
+		name        string
+		service     v1.Service
+		pools       []pool
+		wantCleanup []pool
+		wantErr     error
+	}{
+		{
+			name:        "only the excluded node is found: keep it and request removal of the missing VM's IP configuration",
+			service:     ipv4Service,
+			pools:       []pool{{name: testClusterName, ipConfigIDs: []string{missingVMIPConfigID, detachedNICIPConfigID, missingNICIPConfigID, noNodeNameIPConfigID, excludedIPConfigID}}},
+			wantCleanup: []pool{{name: testClusterName, ipConfigIDs: []string{missingVMIPConfigID}}},
+		},
+		{
+			name:    "IPv4 pool listed first: no cleanup when IPv4 has only an excluded node and IPv6 references a detached NIC and a missing NIC",
+			service: dualStackService,
+			pools:   []pool{ipv4Pool, ipv6Pool},
+		},
+		{
+			name:    "IPv6 pool listed first: no cleanup when IPv4 has only an excluded node and IPv6 references a detached NIC and a missing NIC",
+			service: dualStackService,
+			pools:   []pool{ipv6Pool, ipv4Pool},
+		},
+		{
+			name:    "only IPv4 has another eligible node: request removal of the excluded node's IPv4 membership and the missing VM's IPv6 entry",
+			service: dualStackService,
+			pools: []pool{
+				{name: ipv4Pool.name, ipConfigIDs: []string{excludedIPConfigID, eligibleIPv4ConfigID}},
+				{name: ipv6Pool.name, ipConfigIDs: []string{excludedIPv6ConfigID, missingVMIPConfigID, missingNICIPConfigID}},
+			},
+			wantCleanup: []pool{
+				{name: ipv4Pool.name, ipConfigIDs: []string{excludedIPConfigID}},
+				{name: ipv6Pool.name, ipConfigIDs: []string{missingVMIPConfigID}},
+			},
+		},
+		{
+			name:    "first node lookup fails: return the error without cleanup",
+			service: ipv4Service,
+			pools:   []pool{{name: testClusterName, ipConfigIDs: []string{lookupErrorIPConfigID}}},
+			wantErr: lookupErr,
+		},
+		{
+			name:    "node lookup fails after a missing VM and a detached NIC: return the error without partial cleanup",
+			service: ipv4Service,
+			pools:   []pool{{name: testClusterName, ipConfigIDs: []string{missingVMIPConfigID, detachedNICIPConfigID, cacheErrorIPConfigID}}},
+			wantErr: cacheErr,
+		},
+		{
+			name:    "IPv4 lookup fails after IPv6 selected a missing VM: return the error without cleaning up either pool",
+			service: dualStackService,
+			pools: []pool{
+				{name: testClusterName, ipConfigIDs: []string{lookupErrorIPConfigID}},
+				{name: ipv6Pool.name, ipConfigIDs: []string{missingVMIPConfigID}},
+			},
+			wantErr: lookupErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			az := GetTestCloud(ctrl)
+			vmSet := NewMockVMSet(ctrl)
+			az.VMSet = vmSet
+			az.excludeLoadBalancerNodes = utilsets.NewString(excludedNodeName)
+			vmSet.EXPECT().GetPrimaryVMSetName().Return("vmss")
+
+			lb := &armnetwork.LoadBalancer{Name: ptr.To(testClusterName), Properties: &armnetwork.LoadBalancerPropertiesFormat{}}
+			for _, p := range tc.pools {
+				lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{
+					Name: ptr.To(p.name), Properties: poolProperties(p.ipConfigIDs),
+				})
+				for _, id := range p.ipConfigIDs {
+					lookup, ok := nodeLookupByIPConfigID[id]
+					if !ok {
+						t.Fatalf("no node lookup defined for IP configuration %q", id)
+					}
+					vmSet.EXPECT().GetNodeNameByIPConfigurationID(gomock.Any(), id).Return(lookup.nodeName, "", lookup.err)
+				}
+			}
+			for _, p := range tc.wantCleanup {
+				poolID := az.getBackendPoolID(testClusterName, p.name)
+				pool := &armnetwork.BackendAddressPool{ID: ptr.To(poolID), Properties: poolProperties(p.ipConfigIDs)}
+				vmSet.EXPECT().EnsureBackendPoolDeleted(gomock.Any(), gomock.Any(), []string{poolID}, gomock.Any(), []*armnetwork.BackendAddressPool{pool}, false).Return(false, nil)
+			}
+
+			_, poolAddedToLB, updatedLB, err := newBackendPoolTypeNodeIPConfig(az).ReconcileBackendPools(t.Context(), testClusterName, &tc.service, lb)
+			assert.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr == nil && assert.NotNil(t, updatedLB) {
+				assert.False(t, poolAddedToLB, "all requested backend pools already exist")
+				assert.Len(t, updatedLB.Properties.BackendAddressPools, len(tc.pools))
+				returnedIPConfigIDsByPool := make(map[string][]string)
+				for _, bp := range updatedLB.Properties.BackendAddressPools {
+					name := ptr.Deref(bp.Name, "")
+					for _, ipConfig := range bp.Properties.BackendIPConfigurations {
+						returnedIPConfigIDsByPool[name] = append(returnedIPConfigIDsByPool[name], ptr.Deref(ipConfig.ID, ""))
+					}
+				}
+				for _, p := range tc.pools {
+					assert.ElementsMatch(t, p.ipConfigIDs, returnedIPConfigIDsByPool[p.name], "backend pool %q should retain its IP configuration IDs", p.name)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileBackendPoolsNodeIPConfigDualStackCleanup(t *testing.T) {
+	const (
+		poolIDPrefix       = "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/" + testClusterName + "/backendAddressPools/"
+		ipv4ServicePoolID  = poolIDPrefix + testClusterName
+		ipv6ServicePoolID  = ipv4ServicePoolID + "-" + consts.IPVersionIPv6String
+		ipv4OutboundPoolID = poolIDPrefix + "aksOutboundBackendPool"
+		ipv6OutboundPoolID = ipv4OutboundPoolID + "-" + consts.IPVersionIPv6String
+
+		excludedWorkerNIC      = "excluded-worker-nic"
+		otherEligibleWorker    = "other-eligible-worker"
+		otherEligibleWorkerNIC = otherEligibleWorker + "-nic"
+		nicForMissingVM        = "missing-vm-nic"
+		missingNIC             = "missing-nic"
+	)
+
+	for _, tc := range []struct {
+		name                        string
+		nicsInIPv4Pool              []string
+		nicsInIPv6Pool              []string
+		wantPoolIDsOnIPv4Config     []string
+		wantPoolIDsOnIPv6Config     []string
+		wantUpdatesToExcludedWorker int
+	}{
+		{
+			name:                        "only IPv4 has another eligible worker: remove the excluded worker from the IPv4 pool and keep it in the IPv6 pool",
+			nicsInIPv4Pool:              []string{excludedWorkerNIC, otherEligibleWorkerNIC},
+			nicsInIPv6Pool:              []string{excludedWorkerNIC, nicForMissingVM, missingNIC},
+			wantPoolIDsOnIPv4Config:     []string{ipv4OutboundPoolID},
+			wantPoolIDsOnIPv6Config:     []string{ipv6ServicePoolID, ipv6OutboundPoolID},
+			wantUpdatesToExcludedWorker: 1,
+		},
+		{
+			name:                        "only IPv6 has another eligible worker: remove the excluded worker from the IPv6 pool and keep it in the IPv4 pool",
+			nicsInIPv4Pool:              []string{excludedWorkerNIC, nicForMissingVM, missingNIC},
+			nicsInIPv6Pool:              []string{excludedWorkerNIC, otherEligibleWorkerNIC},
+			wantPoolIDsOnIPv4Config:     []string{ipv4ServicePoolID, ipv4OutboundPoolID},
+			wantPoolIDsOnIPv6Config:     []string{ipv6OutboundPoolID},
+			wantUpdatesToExcludedWorker: 1,
+		},
+		{
+			name:                        "both pools have another eligible worker: remove the excluded worker from both Service pools",
+			nicsInIPv4Pool:              []string{excludedWorkerNIC, otherEligibleWorkerNIC},
+			nicsInIPv6Pool:              []string{excludedWorkerNIC, otherEligibleWorkerNIC},
+			wantPoolIDsOnIPv4Config:     []string{ipv4OutboundPoolID},
+			wantPoolIDsOnIPv6Config:     []string{ipv6OutboundPoolID},
+			wantUpdatesToExcludedWorker: 2,
+		},
+	} {
+		for _, firstListedFamily := range []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol} {
+			t.Run(tc.name+"/LB lists the "+string(firstListedFamily)+" pool first", func(t *testing.T) {
+				reconcile := func(t *testing.T, az *Cloud, excludedNICID string) {
+					t.Helper()
+					nics := az.ComputeClientFactory.GetInterfaceClient().(*mock_interfaceclient.MockInterface)
+					vms := az.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+					notFound := &azcore.ResponseError{StatusCode: http.StatusNotFound}
+					nics.EXPECT().Get(gomock.Any(), az.ResourceGroup, otherEligibleWorkerNIC, nil).Return(buildTestNICWithVMName(otherEligibleWorker), nil).AnyTimes()
+					vms.EXPECT().Get(gomock.Any(), az.ResourceGroup, otherEligibleWorker, nil).Return(&armcompute.VirtualMachine{}, nil).AnyTimes()
+					listedNICs := slices.Concat(tc.nicsInIPv4Pool, tc.nicsInIPv6Pool)
+					if slices.Contains(listedNICs, nicForMissingVM) {
+						nics.EXPECT().Get(gomock.Any(), az.ResourceGroup, nicForMissingVM, nil).Return(buildTestNICWithVMName("missing-vm"), nil).MinTimes(1)
+						vms.EXPECT().Get(gomock.Any(), az.ResourceGroup, "missing-vm", nil).Return(nil, notFound).MinTimes(1)
+					}
+					if slices.Contains(listedNICs, missingNIC) {
+						nics.EXPECT().Get(gomock.Any(), az.ResourceGroup, missingNIC, nil).Return(nil, notFound).MinTimes(1)
+					}
+
+					pool := func(name, id, ipConfig string, nicNames []string) *armnetwork.BackendAddressPool {
+						p := &armnetwork.BackendAddressPool{Name: ptr.To(name), ID: ptr.To(id), Properties: &armnetwork.BackendAddressPoolPropertiesFormat{}}
+						for _, nicName := range nicNames {
+							nicID := excludedNICID
+							if nicName != excludedWorkerNIC {
+								nicID = getNetworkInterfaceID(az.SubscriptionID, az.ResourceGroup, nicName)
+							}
+							ipConfigID := nicID + "/ipConfigurations/" + ipConfig
+							p.Properties.BackendIPConfigurations = append(p.Properties.BackendIPConfigurations, &armnetwork.InterfaceIPConfiguration{ID: ptr.To(ipConfigID)})
+						}
+						return p
+					}
+					ipv4 := pool(testClusterName, ipv4ServicePoolID, "ipconfig1", tc.nicsInIPv4Pool)
+					ipv6 := pool(getBackendPoolName(testClusterName, true), ipv6ServicePoolID, "ipconfigv6", tc.nicsInIPv6Pool)
+					pools := []*armnetwork.BackendAddressPool{ipv4, ipv6}
+					if firstListedFamily == v1.IPv6Protocol {
+						pools = []*armnetwork.BackendAddressPool{ipv6, ipv4}
+					}
+					lb := &armnetwork.LoadBalancer{Name: ptr.To(testClusterName), Properties: &armnetwork.LoadBalancerPropertiesFormat{BackendAddressPools: pools}}
+					lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+					lbClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, testClusterName, nil).Return(lb, nil).Times(1)
+
+					service := getTestServiceDualStack("test", v1.ProtocolTCP, nil, 80)
+					_, poolAdded, _, err := newBackendPoolTypeNodeIPConfig(az).ReconcileBackendPools(t.Context(), testClusterName, &service, lb)
+					assert.NoError(t, err)
+					assert.False(t, poolAdded)
+				}
+				checkPoolMemberships := func(t *testing.T, poolIDsByConfig map[string][]string) {
+					t.Helper()
+					assert.ElementsMatch(t, tc.wantPoolIDsOnIPv4Config, poolIDsByConfig["ipconfig1"], "pool IDs on the excluded worker's IPv4 configuration")
+					assert.ElementsMatch(t, tc.wantPoolIDsOnIPv6Config, poolIDsByConfig["ipconfigv6"], "pool IDs on the excluded worker's IPv6 configuration")
+				}
+
+				t.Run("availability set updates the NIC", func(t *testing.T) {
+					const excludedWorker = "excluded-worker"
+					az := GetTestCloud(gomock.NewController(t)) // Uses the availability-set implementation.
+					az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+					az.excludeLoadBalancerNodes = utilsets.NewString(excludedWorker)
+					nicID := getNetworkInterfaceID(az.SubscriptionID, az.ResourceGroup, excludedWorkerNIC)
+					vm := buildDefaultTestVirtualMachine(az.getAvailabilitySetID(az.ResourceGroup, az.PrimaryAvailabilitySetName), []string{nicID})
+					vmClient := az.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+					vmClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, excludedWorker, nil).Return(vm, nil).AnyTimes()
+
+					currentNIC := buildDefaultTestInterface(true, []string{ipv4ServicePoolID, ipv4OutboundPoolID})
+					currentNIC.ID, currentNIC.Name = ptr.To(nicID), ptr.To(excludedWorkerNIC)
+					currentNIC.Properties.VirtualMachine = buildTestNICWithVMName(excludedWorker).Properties.VirtualMachine
+					currentNIC.Properties.IPConfigurations[0].Name = ptr.To("ipconfig1")
+					ipv6Config := buildDefaultTestInterface(false, []string{ipv6ServicePoolID, ipv6OutboundPoolID}).Properties.IPConfigurations[0]
+					ipv6Config.Name = ptr.To("ipconfigv6")
+					currentNIC.Properties.IPConfigurations = append(currentNIC.Properties.IPConfigurations, ipv6Config)
+
+					nicClient := az.ComputeClientFactory.GetInterfaceClient().(*mock_interfaceclient.MockInterface)
+					nicClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, excludedWorkerNIC, nil).
+						DoAndReturn(func(context.Context, string, string, *string) (*armnetwork.Interface, error) {
+							return deepcopy.Copy(currentNIC).(*armnetwork.Interface), nil
+						}).AnyTimes()
+					nicClient.EXPECT().CreateOrUpdate(gomock.Any(), az.ResourceGroup, excludedWorkerNIC, gomock.Any()).
+						DoAndReturn(func(_ context.Context, _, _ string, updated armnetwork.Interface) (*armnetwork.Interface, error) {
+							currentNIC = deepcopy.Copy(&updated).(*armnetwork.Interface)
+							return &updated, nil
+						}).Times(tc.wantUpdatesToExcludedWorker)
+
+					reconcile(t, az, nicID)
+
+					poolIDsByConfig := make(map[string][]string)
+					for _, config := range currentNIC.Properties.IPConfigurations {
+						for _, pool := range config.Properties.LoadBalancerBackendAddressPools {
+							poolIDsByConfig[*config.Name] = append(poolIDsByConfig[*config.Name], *pool.ID)
+						}
+					}
+					checkPoolMemberships(t, poolIDsByConfig)
+				})
+
+				t.Run("Uniform VMSS updates the VM instance", func(t *testing.T) {
+					const excludedWorker = "worker-000000"
+					az := GetTestCloud(gomock.NewController(t))
+					az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+					az.VMType = consts.VMTypeVMSS
+					az.DisableAvailabilitySetNodes = true
+					az.excludeLoadBalancerNodes = utilsets.NewString(excludedWorker)
+					vmSet, err := newScaleSet(az)
+					if err != nil {
+						t.Fatal(err)
+					}
+					az.VMSet = vmSet
+
+					vmssClient := az.ComputeClientFactory.GetVirtualMachineScaleSetClient().(*mock_virtualmachinescalesetclient.MockInterface)
+					vmssClient.EXPECT().List(gomock.Any(), az.ResourceGroup).Return([]*armcompute.VirtualMachineScaleSet{buildTestVMSS(testVMSSName, "worker-")}, nil).AnyTimes()
+					instances, _, _ := buildTestVirtualMachineEnv(az, testVMSSName, "", 0, []string{excludedWorker}, "Succeeded", true)
+					currentInstance := instances[0]
+					initialConfigs := currentInstance.Properties.NetworkProfileConfiguration.NetworkInterfaceConfigurations[0].Properties.IPConfigurations
+					initialConfigs[0].Properties.LoadBalancerBackendAddressPools = []*armcompute.SubResource{{ID: ptr.To(ipv4ServicePoolID)}, {ID: ptr.To(ipv4OutboundPoolID)}}
+					initialConfigs[1].Properties.LoadBalancerBackendAddressPools = []*armcompute.SubResource{{ID: ptr.To(ipv6ServicePoolID)}, {ID: ptr.To(ipv6OutboundPoolID)}}
+
+					instanceClient := az.ComputeClientFactory.GetVirtualMachineScaleSetVMClient().(*mock_virtualmachinescalesetvmclient.MockInterface)
+					instanceClient.EXPECT().ListVMInstanceView(gomock.Any(), az.ResourceGroup, testVMSSName).
+						DoAndReturn(func(context.Context, string, string) ([]*armcompute.VirtualMachineScaleSetVM, error) {
+							return []*armcompute.VirtualMachineScaleSetVM{deepcopy.Copy(currentInstance).(*armcompute.VirtualMachineScaleSetVM)}, nil
+						}).AnyTimes()
+					instanceClient.EXPECT().BeginUpdate(gomock.Any(), az.ResourceGroup, testVMSSName, "0", gomock.Any(), gomock.Any()).
+						DoAndReturn(func(_ context.Context, _, _, _ string, updated armcompute.VirtualMachineScaleSetVM, _ *armcompute.VirtualMachineScaleSetVMsClientBeginUpdateOptions) (*runtime.Poller[armcompute.VirtualMachineScaleSetVMsClientUpdateResponse], error) {
+							currentInstance.Properties.NetworkProfileConfiguration = deepcopy.Copy(updated.Properties.NetworkProfileConfiguration).(*armcompute.VirtualMachineScaleSetVMNetworkProfileConfiguration)
+							return nil, nil
+						}).Times(tc.wantUpdatesToExcludedWorker)
+
+					nicID := *currentInstance.Properties.NetworkProfile.NetworkInterfaces[0].ID
+					reconcile(t, az, nicID)
+
+					poolIDsByConfig := make(map[string][]string)
+					for _, config := range currentInstance.Properties.NetworkProfileConfiguration.NetworkInterfaceConfigurations[0].Properties.IPConfigurations {
+						for _, pool := range config.Properties.LoadBalancerBackendAddressPools {
+							poolIDsByConfig[*config.Name] = append(poolIDsByConfig[*config.Name], *pool.ID)
+						}
+					}
+					checkPoolMemberships(t, poolIDsByConfig)
+				})
+			})
+		}
+	}
 }
 
 func TestReconcileBackendPoolsNodeIPConfigPreConfigured(t *testing.T) {
@@ -1051,6 +1420,7 @@ func TestGetBackendIPConfigurationsToBeDeleted(t *testing.T) {
 	for _, tc := range []struct {
 		description                         string
 		bipConfigNotFound, bipConfigExclude []*armnetwork.InterfaceIPConfiguration
+		skippedIPConfigCount                int
 		expected                            map[string]bool
 	}{
 		{
@@ -1096,6 +1466,28 @@ func TestGetBackendIPConfigurationsToBeDeleted(t *testing.T) {
 				"ipconfig3": true,
 			},
 		},
+		{
+			description:          "should return only the IP configuration for the VM that was not found when one NIC is skipped and the remaining node is excluded",
+			bipConfigNotFound:    []*armnetwork.InterfaceIPConfiguration{{ID: ptr.To("ipconfig1")}},
+			bipConfigExclude:     []*armnetwork.InterfaceIPConfiguration{{ID: ptr.To("ipconfig3")}},
+			skippedIPConfigCount: 1,
+			expected:             map[string]bool{"ipconfig1": true},
+		},
+		{
+			description:          "should return only the excluded node's IP configuration for removal when one NIC is skipped and a non-excluded node remains",
+			bipConfigExclude:     []*armnetwork.InterfaceIPConfiguration{{ID: ptr.To("ipconfig2")}},
+			skippedIPConfigCount: 1,
+			expected:             map[string]bool{"ipconfig2": true},
+		},
+		{
+			description: "should return no IP configurations for removal when one NIC is skipped and both remaining nodes are excluded",
+			bipConfigExclude: []*armnetwork.InterfaceIPConfiguration{
+				{ID: ptr.To("ipconfig2")},
+				{ID: ptr.To("ipconfig3")},
+			},
+			skippedIPConfigCount: 1,
+			expected:             map[string]bool{},
+		},
 	} {
 		bp := armnetwork.BackendAddressPool{
 			Properties: &armnetwork.BackendAddressPoolPropertiesFormat{
@@ -1107,11 +1499,11 @@ func TestGetBackendIPConfigurationsToBeDeleted(t *testing.T) {
 			},
 		}
 
-		ipConfigs := getBackendIPConfigurationsToBeDeleted(bp, tc.bipConfigNotFound, tc.bipConfigExclude)
+		ipConfigs := getBackendIPConfigurationsToBeDeleted(bp, tc.bipConfigNotFound, tc.bipConfigExclude, tc.skippedIPConfigCount)
 		actual := make(map[string]bool)
 		for _, ipConfig := range ipConfigs {
 			actual[*ipConfig.ID] = true
 		}
-		assert.Equal(t, tc.expected, actual)
+		assert.Equal(t, tc.expected, actual, tc.description)
 	}
 }
