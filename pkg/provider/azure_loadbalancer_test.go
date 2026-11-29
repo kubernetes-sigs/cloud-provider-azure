@@ -10956,6 +10956,7 @@ func TestEnsurePIPTagged(t *testing.T) {
 				"a":                        ptr.To("b"),
 				"c":                        ptr.To("d"),
 				"a=b":                      ptr.To("c=d"),
+				"y":                        ptr.To("zz"),
 				"e":                        ptr.To(""),
 				"k8s-azure-service-suffix": ptr.To("b"),
 				"prefix-k8s-azure-service": ptr.To("b"),
@@ -10964,6 +10965,168 @@ func TestEnsurePIPTagged(t *testing.T) {
 		changed := cloud.ensurePIPTagged(&service, &pip)
 		assert.True(t, changed)
 		assert.Equal(t, expectedPIP, pip)
+	})
+
+	t.Run("ensurePIPTagged should retain first tag value and emit DuplicatePIPTags warning event on duplicate annotation keys", func(t *testing.T) {
+		recorder := record.NewFakeRecorder(10)
+		cloud.eventRecorder = recorder
+		cloud.Tags = ""
+		cloud.TagsMap = nil
+		cloud.SystemTags = ""
+
+		serviceWithDups := v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					consts.ServiceAnnotationAzurePIPTags: "key1=val1,KEY1=val2,key2=val3",
+				},
+			},
+		}
+		targetPIP := armnetwork.PublicIPAddress{
+			Tags: map[string]*string{},
+		}
+		changed := cloud.ensurePIPTagged(&serviceWithDups, &targetPIP)
+		assert.True(t, changed)
+		assert.Equal(t, map[string]*string{
+			"key1": ptr.To("val1"),
+			"key2": ptr.To("val3"),
+		}, targetPIP.Tags)
+
+		var events []string
+		for len(recorder.Events) > 0 {
+			events = append(events, <-recorder.Events)
+		}
+		if assert.Len(t, events, 1) {
+			assert.Contains(t, events[0], "Warning DuplicatePIPTags")
+			assert.Contains(t, events[0], consts.ServiceAnnotationAzurePIPTags)
+			assert.Contains(t, events[0], "KEY1")
+		}
+	})
+
+	t.Run("ensurePIPTagged should retain existing tag and not delete it when duplicate case-insensitive keys are configured and systemTags is set", func(t *testing.T) {
+		cloud.Tags = "owner=team,OWNER=team"
+		cloud.TagsMap = nil
+		cloud.SystemTags = "aks-managed"
+
+		service := v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "test-service",
+			},
+		}
+		targetPIP := armnetwork.PublicIPAddress{
+			Tags: map[string]*string{
+				"OWNER": ptr.To("team"),
+			},
+		}
+		changed := cloud.ensurePIPTagged(&service, &targetPIP)
+		assert.False(t, changed)
+		assert.Equal(t, map[string]*string{
+			"OWNER": ptr.To("team"),
+		}, targetPIP.Tags)
+	})
+
+	t.Run("ensurePIPTagged should remove case-insensitive config duplicates of controller-owned tags", func(t *testing.T) {
+		cloud.Tags = "K8S-AZURE-SERVICE=wrong,k8s-azure-service=ignored,K8S-AZURE-CLUSTER-NAME=wrong-cluster,K8S-AZURE-DNS-LABEL-SERVICE=wrong-dns"
+		cloud.TagsMap = nil
+		cloud.SystemTags = ""
+
+		service := v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "test-service",
+			},
+		}
+		targetPIP := armnetwork.PublicIPAddress{
+			Tags: map[string]*string{
+				consts.ClusterNameKey:     ptr.To("my-cluster"),
+				consts.ServiceTagKey:      ptr.To("default/test-service"),
+				consts.ServiceUsingDNSKey: ptr.To("default/test-service"),
+			},
+		}
+		changed := cloud.ensurePIPTagged(&service, &targetPIP)
+		assert.False(t, changed)
+		assert.Equal(t, map[string]*string{
+			consts.ClusterNameKey:     ptr.To("my-cluster"),
+			consts.ServiceTagKey:      ptr.To("default/test-service"),
+			consts.ServiceUsingDNSKey: ptr.To("default/test-service"),
+		}, targetPIP.Tags)
+	})
+
+	t.Run("ensurePIPTagged should not treat Unicode long-s variant k8ſ-azure-service as reserved", func(t *testing.T) {
+		recorder := record.NewFakeRecorder(10)
+		cloud.eventRecorder = recorder
+		cloud.Tags = ""
+		cloud.TagsMap = nil
+		cloud.SystemTags = ""
+
+		service := v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "long-s-service",
+				Annotations: map[string]string{
+					consts.ServiceAnnotationAzurePIPTags: "k8ſ-azure-service=valid",
+				},
+			},
+		}
+		targetPIP := armnetwork.PublicIPAddress{
+			Tags: map[string]*string{
+				consts.ServiceTagKey: ptr.To("default/long-s-service"),
+			},
+		}
+		changed := cloud.ensurePIPTagged(&service, &targetPIP)
+		assert.True(t, changed)
+		assert.Equal(t, map[string]*string{
+			consts.ServiceTagKey: ptr.To("default/long-s-service"),
+			"k8ſ-azure-service":  ptr.To("valid"),
+		}, targetPIP.Tags)
+		assert.Empty(t, recorder.Events)
+	})
+
+	t.Run("ensurePIPTagged should emit DuplicatePIPTags warning only once per unchanged duplicate annotation", func(t *testing.T) {
+		recorder := record.NewFakeRecorder(10)
+		cloud.eventRecorder = recorder
+		cloud.Tags = ""
+		cloud.TagsMap = nil
+		cloud.SystemTags = ""
+
+		service := v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "dup-rate-limit-svc",
+				UID:       "uid-1",
+				Annotations: map[string]string{
+					consts.ServiceAnnotationAzurePIPTags: "key1=val1,KEY1=val2",
+				},
+			},
+		}
+		targetPIP := armnetwork.PublicIPAddress{
+			Tags: map[string]*string{},
+		}
+
+		// First reconciliation emits warning.
+		assert.True(t, cloud.ensurePIPTagged(&service, &targetPIP))
+		assert.Len(t, recorder.Events, 1)
+		<-recorder.Events
+
+		// Subsequent reconciliations with unchanged annotation do not emit duplicate warnings.
+		assert.False(t, cloud.ensurePIPTagged(&service, &targetPIP))
+		assert.False(t, cloud.ensurePIPTagged(&service, &targetPIP))
+		assert.Empty(t, recorder.Events)
+
+		// Changing the annotation to another duplicate value emits a new warning.
+		service.Annotations[consts.ServiceAnnotationAzurePIPTags] = "key1=val1,KEY1=val3"
+		assert.False(t, cloud.ensurePIPTagged(&service, &targetPIP))
+		assert.Len(t, recorder.Events, 1)
+		<-recorder.Events
+
+		// Fixing and then re-introducing the same duplicate annotation emits a warning again.
+		service.Annotations[consts.ServiceAnnotationAzurePIPTags] = "key1=val1"
+		assert.False(t, cloud.ensurePIPTagged(&service, &targetPIP))
+		assert.Empty(t, recorder.Events)
+
+		service.Annotations[consts.ServiceAnnotationAzurePIPTags] = "key1=val1,KEY1=val3"
+		assert.False(t, cloud.ensurePIPTagged(&service, &targetPIP))
+		assert.Len(t, recorder.Events, 1)
+		<-recorder.Events
 	})
 }
 

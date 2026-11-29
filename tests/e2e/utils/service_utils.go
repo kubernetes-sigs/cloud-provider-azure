@@ -275,7 +275,9 @@ func WaitForServiceEventAfter(
 				continue
 			}
 			eventTime := event.LastTimestamp.Time
-			if eventTime.After(after) {
+			// metav1.Time has 1-second resolution, so an event emitted in the same
+			// second as `after` has LastTimestamp == after.Truncate(time.Second).
+			if !eventTime.Before(after.Truncate(time.Second)) {
 				Logf("Found %s event for service %s after %v: Reason=%s, LastTimestamp=%v, Message=%s",
 					eventType, serviceName, after.Format(time.RFC3339), event.Reason, eventTime.Format(time.RFC3339), event.Message)
 				return true, nil

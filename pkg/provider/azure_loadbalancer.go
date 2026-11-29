@@ -1725,8 +1725,9 @@ var reservedPIPTagKeys = []string{
 // Matching ignores case: Azure resource tag names are case-insensitive.
 // https://learn.microsoft.com/azure/azure-resource-manager/management/tag-resources
 func isPIPReservedTagKey(key string) bool {
+	keyLower := strings.ToLower(key)
 	for _, reserved := range reservedPIPTagKeys {
-		if strings.EqualFold(key, reserved) {
+		if keyLower == strings.ToLower(reserved) {
 			return true
 		}
 	}
@@ -3836,10 +3837,28 @@ func shouldReleaseExistingOwnedPublicIP(
 
 // ensurePIPTagged ensures the public IP of the service is tagged as configured
 func (az *Cloud) ensurePIPTagged(service *v1.Service, pip *armnetwork.PublicIPAddress) bool {
-	configTags := parseTags(az.Tags, az.TagsMap)
+	configTags, droppedConfigKeys := parseTags(az.Tags, az.TagsMap)
+	if len(droppedConfigKeys) > 0 {
+		log.Background().WithName("ensurePIPTagged").V(2).Info("Found duplicate tag keys in cloud configuration", "droppedKeys", droppedConfigKeys)
+	}
+	serviceKey := fmt.Sprintf("%s/%s", getServiceName(service), service.UID)
 	annotationTags := make(map[string]*string)
-	if _, ok := service.Annotations[consts.ServiceAnnotationAzurePIPTags]; ok {
-		annotationTags = parseTags(service.Annotations[consts.ServiceAnnotationAzurePIPTags], map[string]string{})
+	if rawAnnotation, ok := service.Annotations[consts.ServiceAnnotationAzurePIPTags]; ok {
+		var droppedAnnotationKeys []string
+		annotationTags, droppedAnnotationKeys = parseTags(rawAnnotation, nil)
+		if len(droppedAnnotationKeys) > 0 {
+			prev, loaded := az.duplicatePIPTagWarned.Load(serviceKey)
+			if !loaded || prev != rawAnnotation {
+				az.duplicatePIPTagWarned.Store(serviceKey, rawAnnotation)
+				az.Event(service, v1.EventTypeWarning, "DuplicatePIPTags", fmt.Sprintf(
+					"Ignoring duplicate tag keys (case-insensitive) in the %s annotation; keeping the first occurrence, dropped duplicate keys: %s",
+					consts.ServiceAnnotationAzurePIPTags, strings.Join(droppedAnnotationKeys, ", ")))
+			}
+		} else {
+			az.duplicatePIPTagWarned.Delete(serviceKey)
+		}
+	} else {
+		az.duplicatePIPTagWarned.Delete(serviceKey)
 	}
 
 	var ignoredReservedKeys bool
@@ -3873,13 +3892,13 @@ func (az *Cloud) ensurePIPTagged(service *v1.Service, pip *armnetwork.PublicIPAd
 		serviceNameUsingDNS = &v
 	}
 	if clusterName != nil {
-		configTags[consts.ClusterNameKey] = clusterName
+		setTagCaseInsensitive(configTags, consts.ClusterNameKey, clusterName)
 	}
 	if serviceNames != nil {
-		configTags[consts.ServiceTagKey] = serviceNames
+		setTagCaseInsensitive(configTags, consts.ServiceTagKey, serviceNames)
 	}
 	if serviceNameUsingDNS != nil {
-		configTags[consts.ServiceUsingDNSKey] = serviceNameUsingDNS
+		setTagCaseInsensitive(configTags, consts.ServiceUsingDNSKey, serviceNameUsingDNS)
 	}
 
 	tags, changed := az.reconcileTags(pip.Tags, configTags)
@@ -4597,7 +4616,10 @@ func (az *Cloud) ensureLoadBalancerTagged(lb *armnetwork.LoadBalancer) bool {
 	if az.Tags == "" && len(az.TagsMap) == 0 {
 		return false
 	}
-	tags := parseTags(az.Tags, az.TagsMap)
+	tags, droppedKeys := parseTags(az.Tags, az.TagsMap)
+	if len(droppedKeys) > 0 {
+		log.Background().WithName("ensureLoadBalancerTagged").V(2).Info("Found duplicate tag keys in cloud configuration", "droppedKeys", droppedKeys)
+	}
 	if lb.Tags == nil {
 		lb.Tags = make(map[string]*string)
 	}
@@ -4613,7 +4635,10 @@ func (az *Cloud) ensureSecurityGroupTagged(sg *armnetwork.SecurityGroup) bool {
 	if az.Tags == "" && (len(az.TagsMap) == 0) {
 		return false
 	}
-	tags := parseTags(az.Tags, az.TagsMap)
+	tags, droppedKeys := parseTags(az.Tags, az.TagsMap)
+	if len(droppedKeys) > 0 {
+		log.Background().WithName("ensureSecurityGroupTagged").V(2).Info("Found duplicate tag keys in cloud configuration", "droppedKeys", droppedKeys)
+	}
 	if sg.Tags == nil {
 		sg.Tags = make(map[string]*string)
 	}
