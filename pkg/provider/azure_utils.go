@@ -161,6 +161,15 @@ func findKeyInMapCaseInsensitive(targetMap map[string]*string, key string) (bool
 	return false, ""
 }
 
+// setTagCaseInsensitive sets key=value in tags after removing any existing key
+// that matches case-insensitively (using strings.ToLower, matching ARM tag semantics).
+func setTagCaseInsensitive(tags map[string]*string, key string, value *string) {
+	if found, existingKey := findKeyInMapCaseInsensitive(tags, key); found && existingKey != key {
+		delete(tags, existingKey)
+	}
+	tags[key] = value
+}
+
 // This function extends the functionality of findKeyInMapCaseInsensitive by supporting both
 // exact case-insensitive key matching and prefix-based key matching in the given map.
 // 1. If the key is found in the map (case-insensitively), the function returns true and the matching key in the map.

@@ -1781,6 +1781,26 @@ func TestReconcilePLSTags(t *testing.T) {
 		assert.False(t, changed)
 		assert.Equal(t, expectedPLS, pls)
 	})
+
+	t.Run("reconcilePLSTags should remove case-insensitive config duplicates of controller-owned tags", func(t *testing.T) {
+		cloud.Tags = "K8S-AZURE-CLUSTER-NAME=wrong-cluster,K8S-AZURE-OWNER-SERVICE=wrong-svc,foo=bar"
+		cloud.TagsMap = nil
+		cloud.SystemTags = ""
+		pls := armnetwork.PrivateLinkService{
+			Tags: map[string]*string{
+				consts.ClusterNameTagKey:  ptr.To("testCluster1"),
+				consts.OwnerServiceTagKey: ptr.To("default/svc"),
+				"foo":                     ptr.To("bar"),
+			},
+		}
+		changed := cloud.reconcilePLSTags(&pls, &clusterName, &service)
+		assert.False(t, changed)
+		assert.Equal(t, map[string]*string{
+			consts.ClusterNameTagKey:  ptr.To("testCluster1"),
+			consts.OwnerServiceTagKey: ptr.To("default/svc"),
+			"foo":                     ptr.To("bar"),
+		}, pls.Tags)
+	})
 }
 
 func TestGetPLSSubnetName(t *testing.T) {

@@ -156,6 +156,7 @@ type Cloud struct {
 	multipleStandardLoadBalancersActiveNodesLock    sync.Mutex
 	localServiceNameToServiceInfoMap                sync.Map
 	endpointSlicesCache                             sync.Map
+	duplicatePIPTagWarned                           sync.Map
 
 	azureResourceLocker *AzureResourceLocker
 
