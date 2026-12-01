@@ -76,7 +76,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -182,7 +182,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -236,7 +236,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -290,7 +290,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResourcenotfound?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResourcenotfound?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -343,7 +343,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -397,7 +397,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -457,7 +457,7 @@ interactions:
                 - invalid
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -511,7 +511,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -565,7 +565,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroupnotfound/providers/Microsoft.Network/networkSecurityGroups?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroupnotfound/providers/Microsoft.Network/networkSecurityGroups?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -612,7 +612,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-SecurityGroup-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-SecurityGroup/providers/Microsoft.Network/networkSecurityGroups/testResource?api-version=2026-05-01
         method: DELETE
       response:
         proto: HTTP/2.0
