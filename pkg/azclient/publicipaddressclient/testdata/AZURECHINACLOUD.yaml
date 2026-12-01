@@ -76,7 +76,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -182,7 +182,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -236,7 +236,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -290,7 +290,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResourcenotfound?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResourcenotfound?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -343,7 +343,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -397,7 +397,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -457,7 +457,7 @@ interactions:
                 - W/"00000000-0000-0000-0000-000000000000"
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -563,7 +563,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -623,7 +623,7 @@ interactions:
                 - W/"00000000-0000-0000-0000-000000000000"
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -677,7 +677,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -731,7 +731,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddressnotfound/providers/Microsoft.Network/publicIPAddresses?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddressnotfound/providers/Microsoft.Network/publicIPAddresses?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -778,7 +778,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-PublicIPAddress-clie azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-03-01
+        url: https://management.chinacloudapi.cn/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-PublicIPAddress/providers/Microsoft.Network/publicIPAddresses/testResource?api-version=2026-05-01
         method: DELETE
       response:
         proto: HTTP/2.0

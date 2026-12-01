@@ -78,7 +78,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-network-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/virtualNetworks/testVnet?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/virtualNetworks/testVnet?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -188,7 +188,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-network-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/virtualNetworks/testVnet?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/virtualNetworks/testVnet?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -245,7 +245,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-05-01
         method: PATCH
       response:
         proto: HTTP/2.0
@@ -296,7 +296,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/addressLocations?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/addressLocations?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -347,7 +347,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/services?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/services?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -402,7 +402,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/updateAddressLocations?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/updateAddressLocations?api-version=2026-05-01
         method: POST
       response:
         proto: HTTP/2.0
@@ -457,7 +457,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/updateServices?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource/updateServices?api-version=2026-05-01
         method: POST
       response:
         proto: HTTP/2.0
@@ -512,7 +512,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -622,7 +622,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -677,7 +677,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -732,7 +732,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResourcenotfound?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResourcenotfound?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -787,7 +787,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-05-01
         method: PUT
       response:
         proto: HTTP/2.0
@@ -844,7 +844,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -899,7 +899,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -954,7 +954,7 @@ interactions:
                 - application/json
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGatewaynotfound/providers/Microsoft.Network/serviceGateways?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGatewaynotfound/providers/Microsoft.Network/serviceGateways?api-version=2026-05-01
         method: GET
       response:
         proto: HTTP/2.0
@@ -1003,7 +1003,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-ServiceGateway-clien azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/serviceGateways/testResource?api-version=2026-05-01
         method: DELETE
       response:
         proto: HTTP/2.0
@@ -1113,7 +1113,7 @@ interactions:
         headers:
             User-Agent:
                 - ccm-network-client azsdk-go-armnetwork/v12.1.0 (go1.26.4; darwin)
-        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/virtualNetworks/testVnet?api-version=2026-03-01
+        url: https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/aks-cit-ServiceGateway/providers/Microsoft.Network/virtualNetworks/testVnet?api-version=2026-05-01
         method: DELETE
       response:
         proto: HTTP/2.0
