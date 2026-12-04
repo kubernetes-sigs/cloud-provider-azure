@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,8 +48,10 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
+	netutils "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
@@ -62,6 +65,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/securitygroup"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/subnet"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/zone"
+	"sigs.k8s.io/cloud-provider-azure/pkg/util/deepcopy"
 	"sigs.k8s.io/cloud-provider-azure/pkg/util/iputil"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
 )
@@ -6222,6 +6226,429 @@ func getTestLoadBalancerDualStack(name, rgName, clusterName, identifier *string,
 		},
 	})
 	return lb
+}
+
+func getTestLoadBalancerWithSharedPools(az *Cloud, internal bool) *armnetwork.LoadBalancer {
+	lbName := testClusterName
+	if internal {
+		lbName += consts.InternalLoadBalancerNameSuffix
+	}
+	pools := []*armnetwork.BackendAddressPool{
+		buildTestLoadBalancerBackendPoolWithIPs(testClusterName, []string{"10.0.0.4"}),
+		buildTestLoadBalancerBackendPoolWithIPs(testClusterName+ipv6Suffix, []string{"fd00::4"}),
+	}
+	for _, pool := range pools {
+		pool.ID = ptr.To(az.getBackendPoolID(lbName, *pool.Name))
+	}
+	return &armnetwork.LoadBalancer{
+		Name:       &lbName,
+		SKU:        &armnetwork.LoadBalancerSKU{Name: ptr.To(armnetwork.LoadBalancerSKUNameStandard)},
+		Properties: &armnetwork.LoadBalancerPropertiesFormat{BackendAddressPools: pools},
+	}
+}
+
+func addTestLocalServiceBackendPools(az *Cloud, lb *armnetwork.LoadBalancer, svc *v1.Service, families []v1.IPFamily, nodeIPv4, nodeIPv6 string) {
+	for _, family := range families {
+		name := getLocalServiceBackendPoolName(getServiceName(svc), family == v1.IPv6Protocol)
+		id := az.getBackendPoolID(*lb.Name, name)
+		if slices.ContainsFunc(lb.Properties.BackendAddressPools, func(p *armnetwork.BackendAddressPool) bool { return strings.EqualFold(*p.ID, id) }) {
+			continue
+		}
+		nodeIP := nodeIPv4
+		if family == v1.IPv6Protocol {
+			nodeIP = nodeIPv6
+		}
+		pool := buildTestLoadBalancerBackendPoolWithIPs(name, []string{nodeIP})
+		pool.ID = &id
+		lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, pool)
+	}
+}
+
+func addTestLocalServiceToLB(t *testing.T, az *Cloud, lb *armnetwork.LoadBalancer, svc, frontendOwner *v1.Service, nodeIPv4, nodeIPv6 string) {
+	t.Helper()
+	addTestLocalServiceBackendPools(az, lb, svc, svc.Spec.IPFamilies, nodeIPv4, nodeIPv6)
+	frontendNames := az.getFrontendIPConfigNames(frontendOwner)
+	poolIDs := az.getBackendPoolIDsForService(svc, testClusterName, *lb.Name)
+	for _, family := range svc.Spec.IPFamilies {
+		isIPv6 := family == v1.IPv6Protocol
+		name := frontendNames[isIPv6]
+		id := az.getFrontendIPConfigID(*lb.Name, name)
+		if !slices.ContainsFunc(lb.Properties.FrontendIPConfigurations, func(frontend *armnetwork.FrontendIPConfiguration) bool { return strings.EqualFold(*frontend.ID, id) }) {
+			props := &armnetwork.FrontendIPConfigurationPropertiesFormat{}
+			if requiresInternalLoadBalancer(frontendOwner) {
+				ingress := frontendOwner.Status.LoadBalancer.Ingress
+				i := slices.IndexFunc(ingress, func(addr v1.LoadBalancerIngress) bool { return netutils.IsIPv6String(addr.IP) == isIPv6 })
+				if i < 0 {
+					t.Fatalf("missing %s ingress IP for %s", family, getServiceName(frontendOwner))
+				}
+				props.PrivateIPAddress = ptr.To(ingress[i].IP)
+				props.PrivateIPAddressVersion = ptr.To(armnetwork.IPVersion(family))
+				props.Subnet = &armnetwork.Subnet{ID: ptr.To(rgprefix + "/providers/Microsoft.Network/virtualNetworks/vnet/subnets/subnet")}
+			} else {
+				props.PublicIPAddress = &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf("%s/providers/Microsoft.Network/publicIPAddresses/%s-%s", rgprefix, testClusterName, name))}
+			}
+			lb.Properties.FrontendIPConfigurations = append(lb.Properties.FrontendIPConfigurations, &armnetwork.FrontendIPConfiguration{Name: &name, ID: &id, Properties: props})
+		}
+		for _, port := range svc.Spec.Ports {
+			ruleName := az.getLoadBalancerRuleName(svc, port.Protocol, port.Port, isIPv6)
+			probeID := az.getLoadBalancerProbeID(*lb.Name, ruleName)
+			lb.Properties.Probes = append(lb.Properties.Probes, &armnetwork.Probe{Name: &ruleName, ID: &probeID})
+			lb.Properties.LoadBalancingRules = append(lb.Properties.LoadBalancingRules, &armnetwork.LoadBalancingRule{
+				Name: &ruleName,
+				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
+					FrontendPort:            ptr.To(port.Port),
+					FrontendIPConfiguration: &armnetwork.SubResource{ID: &id},
+					BackendAddressPool:      &armnetwork.SubResource{ID: ptr.To(poolIDs[isIPv6])},
+					Probe:                   &armnetwork.SubResource{ID: &probeID},
+				},
+			})
+		}
+	}
+}
+
+func TestReconcileLoadBalancerRemovesBackendPoolsWhenLocalServiceIsDeleted(t *testing.T) {
+	const (
+		local = v1.ServiceExternalTrafficPolicyLocal
+		ipv4  = v1.IPv4Protocol
+		ipv6  = v1.IPv6Protocol
+	)
+	k8sFx := fixture.NewFixture().Kubernetes()
+	port80 := v1.ServicePort{Protocol: v1.ProtocolTCP, Port: 80}
+	port81 := v1.ServicePort{Protocol: v1.ProtocolTCP, Port: 81}
+	for _, tc := range []struct {
+		desc                      string
+		serviceToDelete           v1.Service
+		survivingService          v1.Service
+		sharedFrontend            bool
+		outboundPoolName          string
+		preconfigureExternalPools bool
+		remainingPoolFamilies     []v1.IPFamily
+		lbUpdateErr               error
+	}{
+		{
+			desc: "removes both pools of the deleted dual-stack Service and keeps the surviving Service's pools",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "removes the IPv4-only Service's pool and keeps the dual-stack Service's pools",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "removes the IPv6-only Service's pool and keeps the dual-stack Service's pools",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "removes both pools of the deleted dual-stack Service from the internal LB",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.100", "fd00::100"}).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.101", "fd00::101"}).Build(),
+		},
+		{
+			desc: "removes both pools from the internal LB when only external backend pools are preconfigured",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.100", "fd00::100"}).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.101", "fd00::101"}).Build(),
+			preconfigureExternalPools: true,
+		},
+		{
+			desc: "keeps the preconfigured external backend pools but removes the deleted Service's frontends, rules and probes",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			preconfigureExternalPools: true,
+		},
+		{
+			desc: "removes the deleted Service's pools but keeps the shared frontends",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			sharedFrontend: true,
+		},
+		{
+			desc: "deleting local-service keeps the IPv4 pool for local-service-ipv6",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("local-service").WithUID("service1").
+				WithIPFamilies(ipv4).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("local-service-ipv6").WithUID("service2").
+				WithIPFamilies(ipv4).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "deleting local-service-ipv6 removes its IPv4 pool and keeps the pool for local-service",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("local-service-ipv6").WithUID("service1").
+				WithIPFamilies(ipv4).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("local-service").WithUID("service2").
+				WithIPFamilies(ipv4).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "keeps the pool used by the surviving Service's rule when pool names collide",
+			serviceToDelete: k8sFx.Service().WithNamespace("ns-a").WithName("svc").WithUID("service1").
+				WithIPFamilies(ipv4).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace("ns").WithName("a-svc").WithUID("service2").
+				WithIPFamilies(ipv4).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "keeps the shared IPv6 pool when it matches the deleted Service's IPv4 pool",
+			serviceToDelete: k8sFx.Service().WithNamespace(strings.ToLower(testClusterName)).WithName("ipv6").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "removes the Service's stale IPv6 pool but keeps the outbound pool matching its IPv4 pool name",
+			serviceToDelete: k8sFx.Service().WithNamespace("aksoutboundbackendpool").WithName("ipv6").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			outboundPoolName:      "aksOutboundBackendPool-ipv6",
+			remainingPoolFamilies: []v1.IPFamily{ipv6},
+		},
+		{
+			desc: "removes both pools when the deleted Service's frontends, rules and probes are already gone",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			remainingPoolFamilies: []v1.IPFamily{ipv4, ipv6},
+		},
+		{
+			desc: "removes the remaining IPv4 pool of a dual-stack Service",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			remainingPoolFamilies: []v1.IPFamily{ipv4},
+		},
+		{
+			desc: "removes the remaining IPv6 pool of a dual-stack Service",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			remainingPoolFamilies: []v1.IPFamily{ipv6},
+		},
+		{
+			desc: "returns the LB update error",
+			serviceToDelete: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			survivingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			lbUpdateErr: errors.New("api error"),
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			serviceToDelete, survivingService := &tc.serviceToDelete, &tc.survivingService
+			az := GetTestCloud(gomock.NewController(t))
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			az.LoadBalancerBackendPoolConfigurationType = consts.LoadBalancerBackendPoolConfigurationTypeNodeIP
+			az.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{{Name: testClusterName}}
+			az.multipleStandardLoadBalancerConfigurationsSynced = true
+
+			lb := getTestLoadBalancerWithSharedPools(az, requiresInternalLoadBalancer(survivingService))
+			frontendOwner := survivingService
+			if tc.sharedFrontend {
+				frontendOwner = serviceToDelete
+			}
+			addTestLocalServiceToLB(t, az, lb, survivingService, frontendOwner, "10.0.0.5", "fd00::5")
+			if tc.preconfigureExternalPools {
+				az.PreConfiguredBackendPoolLoadBalancerTypes = consts.PreConfiguredBackendPoolLoadBalancerTypesExternal
+				if !requiresInternalLoadBalancer(serviceToDelete) {
+					addTestLocalServiceBackendPools(az, lb, serviceToDelete, serviceToDelete.Spec.IPFamilies, "10.0.0.23", "fd00::23")
+				}
+			}
+			if tc.outboundPoolName != "" {
+				poolID := az.getBackendPoolID(*lb.Name, tc.outboundPoolName)
+				lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools, &armnetwork.BackendAddressPool{
+					Name: ptr.To(tc.outboundPoolName), ID: &poolID,
+				})
+				lb.Properties.OutboundRules = []*armnetwork.OutboundRule{{
+					Name: ptr.To("aksOutboundRule-ipv6"),
+					Properties: &armnetwork.OutboundRulePropertiesFormat{
+						BackendAddressPool:       &armnetwork.SubResource{ID: &poolID},
+						FrontendIPConfigurations: []*armnetwork.SubResource{{ID: lb.Properties.FrontendIPConfigurations[0].ID}},
+						Protocol:                 ptr.To(armnetwork.LoadBalancerOutboundRuleProtocolAll),
+					},
+				}}
+			}
+			expectedLBProperties := deepcopy.Copy(lb.Properties).(*armnetwork.LoadBalancerPropertiesFormat)
+
+			if tc.remainingPoolFamilies == nil {
+				addTestLocalServiceToLB(t, az, lb, serviceToDelete, serviceToDelete, "10.0.0.4", "fd00::4")
+			} else {
+				addTestLocalServiceBackendPools(az, lb, serviceToDelete, tc.remainingPoolFamilies, "10.0.0.4", "fd00::4")
+			}
+
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			lbClient.EXPECT().List(gomock.Any(), "rg").DoAndReturn(func(context.Context, string) ([]*armnetwork.LoadBalancer, error) {
+				return []*armnetwork.LoadBalancer{lb}, nil
+			}).AnyTimes()
+			az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface).
+				EXPECT().List(gomock.Any(), "rg").Return(nil, nil).AnyTimes()
+			az.plsRepo.(*privatelinkservice.MockRepository).EXPECT().
+				Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(&armnetwork.PrivateLinkService{ID: ptr.To(consts.PrivateLinkServiceNotExistID)}, nil).AnyTimes()
+
+			lbClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", *lb.Name, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, updatedLB armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
+					assert.Equal(t, expectedLBProperties, updatedLB.Properties)
+					poolIDs := utilsets.NewString()
+					for _, pool := range updatedLB.Properties.BackendAddressPools {
+						poolIDs.Insert(*pool.ID)
+					}
+					for _, rule := range updatedLB.Properties.LoadBalancingRules {
+						id := *rule.Properties.BackendAddressPool.ID
+						assert.True(t, poolIDs.Has(id), "missing backend pool %s for rule %s", id, *rule.Name)
+					}
+					if tc.lbUpdateErr != nil {
+						return nil, tc.lbUpdateErr
+					}
+					lb = &updatedLB
+					return lb, nil
+				}).Times(1)
+			if tc.lbUpdateErr == nil {
+				lbClient.EXPECT().Get(gomock.Any(), "rg", *lb.Name, gomock.Any()).
+					DoAndReturn(func(context.Context, string, string, *string) (*armnetwork.LoadBalancer, error) {
+						return lb, nil
+					}).AnyTimes()
+			}
+
+			reconciledLB, needRetry, err := az.reconcileLoadBalancer(context.Background(), testClusterName, serviceToDelete, nil, false)
+			assert.False(t, needRetry)
+			if tc.lbUpdateErr != nil {
+				assert.ErrorIs(t, err, tc.lbUpdateErr)
+				return
+			}
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, expectedLBProperties, reconciledLB.Properties)
+
+			// Repeating deletion must not issue another LB update.
+			_, needRetry, err = az.reconcileLoadBalancer(context.Background(), testClusterName, serviceToDelete, nil, false)
+			assert.NoError(t, err)
+			assert.False(t, needRetry)
+		})
+	}
+}
+
+func TestReconcileLoadBalancerFlippedCleanupPreservesCurrentLoadBalancer(t *testing.T) {
+	const (
+		local = v1.ServiceExternalTrafficPolicyLocal
+		ipv4  = v1.IPv4Protocol
+		ipv6  = v1.IPv6Protocol
+	)
+	k8sFx := fixture.NewFixture().Kubernetes()
+	port80 := v1.ServicePort{Protocol: v1.ProtocolTCP, Port: 80}
+	port81 := v1.ServicePort{Protocol: v1.ProtocolTCP, Port: 81}
+	for _, tc := range []struct {
+		desc                 string
+		currentService       v1.Service
+		remainingService     v1.Service
+		hasStaleServicePools bool
+	}{
+		{
+			desc: "leaves both LBs unchanged when the internal LB has no stale pools",
+			currentService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			remainingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.101", "fd00::101"}).Build(),
+		},
+		{
+			desc: "removes only the current Service's stale pools from the internal LB",
+			currentService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).Build(),
+			remainingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.101", "fd00::101"}).Build(),
+			hasStaleServicePools: true,
+		},
+		{
+			desc: "leaves both LBs unchanged when the external LB has no stale pools",
+			currentService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.100", "fd00::100"}).Build(),
+			remainingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+		},
+		{
+			desc: "removes only the current Service's stale pools from the external LB",
+			currentService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service1").WithUID("service1").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port80).
+				WithInternalEnabled().WithIngressIPs([]string{"10.0.0.100", "fd00::100"}).Build(),
+			remainingService: k8sFx.Service().WithNamespace(v1.NamespaceDefault).WithName("service2").WithUID("service2").
+				WithIPFamilies(ipv4, ipv6).WithExternalTrafficPolicy(local).WithPorts(port81).Build(),
+			hasStaleServicePools: true,
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			currentService, remainingService := &tc.currentService, &tc.remainingService
+			az := GetTestCloud(gomock.NewController(t))
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			az.LoadBalancerBackendPoolConfigurationType = consts.LoadBalancerBackendPoolConfigurationTypeNodeIP
+			az.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{{
+				Name: testClusterName,
+				MultipleStandardLoadBalancerConfigurationStatus: config.MultipleStandardLoadBalancerConfigurationStatus{
+					ActiveServices: utilsets.NewString(getServiceName(currentService), getServiceName(remainingService)),
+				},
+			}}
+			az.multipleStandardLoadBalancerConfigurationsSynced = true
+
+			expectedCurrentLB := getTestLoadBalancerWithSharedPools(az, requiresInternalLoadBalancer(currentService))
+			addTestLocalServiceToLB(t, az, expectedCurrentLB, currentService, currentService, "10.0.0.4", "fd00::4")
+			expectedLBToCleanUp := getTestLoadBalancerWithSharedPools(az, requiresInternalLoadBalancer(remainingService))
+			addTestLocalServiceToLB(t, az, expectedLBToCleanUp, remainingService, remainingService, "10.0.0.5", "fd00::5")
+
+			currentLB := deepcopy.Copy(expectedCurrentLB).(*armnetwork.LoadBalancer)
+			lbToCleanUp := deepcopy.Copy(expectedLBToCleanUp).(*armnetwork.LoadBalancer)
+			if tc.hasStaleServicePools {
+				addTestLocalServiceBackendPools(az, lbToCleanUp, currentService, currentService.Spec.IPFamilies, "10.0.0.4", "fd00::4")
+			}
+
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			lbClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.LoadBalancer{currentLB, lbToCleanUp}, nil).AnyTimes()
+			az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface).
+				EXPECT().List(gomock.Any(), "rg").Return(nil, nil).AnyTimes()
+			if tc.hasStaleServicePools {
+				lbClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", *lbToCleanUp.Name, gomock.Any()).
+					DoAndReturn(func(_ context.Context, _, _ string, updatedLB armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
+						assert.Equal(t, expectedLBToCleanUp, &updatedLB)
+						lbToCleanUp = &updatedLB
+						return lbToCleanUp, nil
+					}).Times(1)
+				lbClient.EXPECT().Get(gomock.Any(), "rg", *lbToCleanUp.Name, gomock.Any()).
+					DoAndReturn(func(context.Context, string, string, *string) (*armnetwork.LoadBalancer, error) {
+						return lbToCleanUp, nil
+					}).Times(1)
+			}
+
+			reconciledLB, needRetry, err := az.reconcileLoadBalancer(context.Background(), testClusterName, flipServiceInternalAnnotation(currentService), nil, false)
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.False(t, needRetry)
+			assert.Equal(t, expectedCurrentLB, currentLB)
+			assert.Equal(t, expectedLBToCleanUp, reconciledLB)
+			activeServices := az.MultipleStandardLoadBalancerConfigurations[0].ActiveServices
+			assert.True(t, activeServices.Has(getServiceName(currentService)))
+			assert.True(t, activeServices.Has(getServiceName(remainingService)))
+		})
+	}
 }
 
 func TestReconcileLoadBalancerCommon(t *testing.T) {
