@@ -2257,6 +2257,51 @@ func (az *Cloud) reconcileLoadBalancer(ctx context.Context, clusterName string, 
 	if lbRulesChanged {
 		dirtyLb = true
 	}
+	// Remove the Local Service's unused backend pools in the same LB update as its load balancing rules.
+	if !wantLb && az.UseMultipleStandardLoadBalancers() && isLocalService(service) && !isBackendPoolPreConfigured {
+		// A Local Service's <namespace>-<service>[-ipv6] pool name can match a pool
+		// the Service doesn't own. Keep shared cluster pools even when unused, and
+		// keep pools still used by a load balancing rule or an outbound rule.
+		// TODO: Migrate all Local Service pools to names based on the Service UID and IP family.
+		// With unique names, deletion can look for both IPv4 and IPv6 pools without checking rules,
+		// even if the Service changed from dual-stack to single-stack.
+		poolIDsToKeep := utilsets.NewString()
+		for _, id := range az.getBackendPoolIDs(clusterName, lbName) {
+			poolIDsToKeep.Insert(id)
+		}
+		keepPool := func(pool *armnetwork.SubResource) {
+			if pool != nil && pool.ID != nil {
+				poolIDsToKeep.Insert(*pool.ID)
+			}
+		}
+		for _, rule := range lb.Properties.LoadBalancingRules {
+			if rule == nil || rule.Properties == nil {
+				continue
+			}
+			keepPool(rule.Properties.BackendAddressPool)
+			for _, pool := range rule.Properties.BackendAddressPools {
+				keepPool(pool)
+			}
+		}
+		for _, rule := range lb.Properties.OutboundRules {
+			if rule != nil && rule.Properties != nil {
+				keepPool(rule.Properties.BackendAddressPool)
+			}
+		}
+		servicePoolNames := utilsets.NewString()
+		for _, family := range service.Spec.IPFamilies {
+			isIPv6 := family == v1.IPv6Protocol
+			if !poolIDsToKeep.Has(lbBackendPoolIDs[isIPv6]) {
+				servicePoolNames.Insert(getLocalServiceBackendPoolName(serviceName, isIPv6))
+			}
+		}
+		for i := len(lb.Properties.BackendAddressPools) - 1; i >= 0; i-- {
+			if servicePoolNames.Has(ptr.Deref(lb.Properties.BackendAddressPools[i].Name, "")) {
+				lb.Properties.BackendAddressPools = append(lb.Properties.BackendAddressPools[:i], lb.Properties.BackendAddressPools[i+1:]...)
+				dirtyLb = true
+			}
+		}
+	}
 	if changed := az.ensureLoadBalancerTagged(lb); changed {
 		dirtyLb = true
 	}
