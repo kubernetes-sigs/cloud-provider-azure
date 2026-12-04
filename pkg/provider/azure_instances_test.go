@@ -798,6 +798,40 @@ func TestInstanceExistsByProviderID(t *testing.T) {
 		assert.NoError(t, err)
 		assert.False(t, exist)
 	})
+
+	t.Run("InstanceExistsByProviderID should return true if a standalone VM exists but the cache is stale and already has the node name", func(t *testing.T) {
+		ss, err := NewTestScaleSet(ctrl)
+		assert.NoError(t, err)
+		cloud.VMSet = ss
+
+		vmName := "aks-pool-12345678-vms2"
+		providerID := "azure:///subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/" + vmName
+		vm := &armcompute.VirtualMachine{
+			Name: ptr.To(vmName),
+			ID:   ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/" + vmName),
+			Properties: &armcompute.VirtualMachineProperties{
+				OSProfile: &armcompute.OSProfile{ComputerName: ptr.To(vmName)},
+			},
+		}
+		// The node registered after the VM list but before the node names were read,
+		// so the node name is in ClusterNodeNames while the VM is missing from the VM sets.
+		ss.nodeNames = utilsets.NewString(vmName)
+
+		mockVMsClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+		gomock.InOrder(
+			mockVMsClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{}, nil).Times(1),
+			mockVMsClient.EXPECT().List(gomock.Any(), gomock.Any()).Return([]*armcompute.VirtualMachine{vm}, nil).AnyTimes(),
+		)
+		mockVMsClient.EXPECT().Get(gomock.Any(), "rg", vmName, gomock.Any()).Return(vm, nil).AnyTimes()
+
+		// Populate the stale cache.
+		_, err = ss.nonVmssUniformNodesCache.Get(context.Background(), consts.NonVmssUniformNodesKey, azcache.CacheReadTypeDefault)
+		assert.NoError(t, err)
+
+		exist, err := cloud.InstanceExistsByProviderID(context.Background(), providerID)
+		assert.NoError(t, err)
+		assert.True(t, exist)
+	})
 }
 
 func TestNodeAddressesByProviderID(t *testing.T) {

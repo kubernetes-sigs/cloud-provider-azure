@@ -474,7 +474,27 @@ func (ss *ScaleSet) getVMManagementTypeByProviderID(ctx context.Context, provide
 	// The providerID is not in the cache. The VM has either been created after the last
 	// cache refresh or been deleted. Query ARM directly to tell them apart, so that a deleted
 	// VM is reported as cloudprovider.InstanceNotFound and its node can be removed.
-	return ss.getVMManagementTypeByProviderIDFromARM(ctx, providerID)
+	vmManagementType, err = ss.getVMManagementTypeByProviderIDFromARM(ctx, providerID)
+	if err != nil {
+		return ManagedByUnknownVMSet, err
+	}
+
+	// The VM exists but the cache is stale. Refresh the cache so that subsequent lookups by
+	// node name (e.g. GetInstanceIDByNodeName) see this VM. Otherwise, if the node name is
+	// already in ClusterNodeNames, getVMManagementTypeByNodeName would treat the node as
+	// vmss uniform and report the existing VM as not found.
+	if err := ss.refreshNonVmssUniformNodesCache(ctx); err != nil {
+		return ManagedByUnknownVMSet, err
+	}
+	return vmManagementType, nil
+}
+
+// refreshNonVmssUniformNodesCache force refreshes nonVmssUniformNodesCache.
+func (ss *ScaleSet) refreshNonVmssUniformNodesCache(ctx context.Context) error {
+	ss.lockMap.LockEntry(consts.VMManagementTypeLockKey)
+	defer ss.lockMap.UnlockEntry(consts.VMManagementTypeLockKey)
+	_, err := ss.nonVmssUniformNodesCache.Get(ctx, consts.NonVmssUniformNodesKey, azcache.CacheReadTypeForceRefresh)
+	return err
 }
 
 // getVMManagementTypeByProviderIDFromCache looks up the providerID in nonVmssUniformNodesCache.
