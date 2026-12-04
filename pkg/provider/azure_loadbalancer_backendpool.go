@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
@@ -100,7 +101,6 @@ func (bc *backendPoolTypeNodeIPConfig) ReconcileBackendPools(
 	mc := metrics.NewMetricContext("services", "migrate_to_nic_based_backend_pool", bc.ResourceGroup, bc.getNetworkResourceSubscriptionID(), serviceName)
 
 	backendpoolToBeDeleted := []*armnetwork.BackendAddressPool{}
-	lbBackendPoolIDsSlice := []string{}
 	for i := len(newBackendPools) - 1; i >= 0; i-- {
 		bp := newBackendPools[i]
 		found, isIPv6 := isLBBackendPoolsExisting(lbBackendPoolNames, bp.Name)
@@ -133,17 +133,29 @@ func (bc *backendPoolTypeNodeIPConfig) ReconcileBackendPools(
 			}
 
 			var backendIPConfigurationsToBeDeleted, bipConfigNotFound, bipConfigExclude []*armnetwork.InterfaceIPConfiguration
+			var skippedIPConfigCount int
 			if bp.Properties != nil && bp.Properties.BackendIPConfigurations != nil {
 				for _, ipConf := range bp.Properties.BackendIPConfigurations {
 					ipConfID := ptr.Deref(ipConf.ID, "")
 					nodeName, _, err := bc.VMSet.GetNodeNameByIPConfigurationID(ctx, ipConfID)
 					if err != nil {
-						if errors.Is(err, cloudprovider.InstanceNotFound) {
+						switch {
+						case errors.Is(err, cloudprovider.InstanceNotFound):
 							logger.V(2).Info("vm not found for ipConfID", "serviceName", serviceName, "ipConfID", ipConfID)
 							bipConfigNotFound = append(bipConfigNotFound, ipConf)
-						} else {
+							continue
+						case errors.Is(err, errNICNotFound):
+							logger.V(2).Info("Skipped backend IP configuration because its NIC was not found", "serviceName", serviceName, "ipConfID", ipConfID)
+						case errors.Is(err, errNICNotAttachedToVM):
+							logger.V(2).Info("Skipped backend IP configuration because its NIC is not attached to a VM", "serviceName", serviceName, "ipConfID", ipConfID)
+						default:
 							return false, false, nil, err
 						}
+					}
+					if err != nil || nodeName == "" {
+						// Track skipped IP configurations so they don't count as remaining nodes.
+						skippedIPConfigCount++
+						continue
 					}
 
 					// If a node is not supposed to be included in the LB, it
@@ -162,7 +174,7 @@ func (bc *backendPoolTypeNodeIPConfig) ReconcileBackendPools(
 					}
 				}
 			}
-			backendIPConfigurationsToBeDeleted = getBackendIPConfigurationsToBeDeleted(*bp, bipConfigNotFound, bipConfigExclude)
+			backendIPConfigurationsToBeDeleted = getBackendIPConfigurationsToBeDeleted(*bp, bipConfigNotFound, bipConfigExclude, skippedIPConfigCount)
 			if len(backendIPConfigurationsToBeDeleted) > 0 {
 				backendpoolToBeDeleted = append(backendpoolToBeDeleted, &armnetwork.BackendAddressPool{
 					ID: ptr.To(lbBackendPoolIDs[isIPv6]),
@@ -170,15 +182,14 @@ func (bc *backendPoolTypeNodeIPConfig) ReconcileBackendPools(
 						BackendIPConfigurations: backendIPConfigurationsToBeDeleted,
 					},
 				})
-				lbBackendPoolIDsSlice = append(lbBackendPoolIDsSlice, lbBackendPoolIDs[isIPv6])
 			}
 		} else {
 			logger.V(10).Info("lb backendpool - found unmanaged backendpool", "serviceName", serviceName, "backendPoolName", ptr.Deref(bp.Name, ""))
 		}
 	}
-	if len(backendpoolToBeDeleted) > 0 {
-		// decouple the backendPool from the node
-		updated, err := bc.VMSet.EnsureBackendPoolDeleted(ctx, service, lbBackendPoolIDsSlice, vmSetName, backendpoolToBeDeleted, false)
+	// Decouple each backend pool only from the nodes selected for removal from that pool.
+	for _, pool := range backendpoolToBeDeleted {
+		updated, err := bc.VMSet.EnsureBackendPoolDeleted(ctx, service, []string{*pool.ID}, vmSetName, []*armnetwork.BackendAddressPool{pool}, false)
 		if err != nil {
 			return false, false, nil, err
 		}
@@ -218,6 +229,7 @@ func (bc *backendPoolTypeNodeIPConfig) ReconcileBackendPools(
 func getBackendIPConfigurationsToBeDeleted(
 	bp armnetwork.BackendAddressPool,
 	bipConfigNotFound, bipConfigExclude []*armnetwork.InterfaceIPConfiguration,
+	skippedIPConfigCount int,
 ) []*armnetwork.InterfaceIPConfiguration {
 	logger := log.Background().WithName("getBackendIPConfigurationsToBeDeleted")
 	if bp.Properties == nil || bp.Properties.BackendIPConfigurations == nil {
@@ -235,6 +247,10 @@ func getBackendIPConfigurationsToBeDeleted(
 
 	var bipConfigToBeDeleted []*armnetwork.InterfaceIPConfiguration
 	ipConfigs := bp.Properties.BackendIPConfigurations
+	if len(bipConfigNotFound) > 0 {
+		// Selecting IP configurations for cleanup must not modify the backend pool.
+		ipConfigs = slices.Clone(ipConfigs)
+	}
 	for i := len(ipConfigs) - 1; i >= 0; i-- {
 		ipConfigID := ptr.Deref(ipConfigs[i].ID, "")
 		if bipConfigNotFoundIDSet.Has(ipConfigID) {
@@ -250,7 +266,8 @@ func getBackendIPConfigurationsToBeDeleted(
 			unwantedIPConfigs = append(unwantedIPConfigs, ipConfig)
 		}
 	}
-	if len(unwantedIPConfigs) == len(ipConfigs) {
+	// Keep excluded nodes if they are the only nodes we could identify in the pool.
+	if len(unwantedIPConfigs) == len(ipConfigs)-skippedIPConfigCount {
 		logger.V(2).Info("the pool is empty or will be empty after removing the unwanted IP addresses, skipping the removal")
 		return bipConfigToBeDeleted
 	}
