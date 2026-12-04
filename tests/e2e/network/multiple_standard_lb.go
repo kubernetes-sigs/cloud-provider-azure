@@ -19,6 +19,7 @@ package network
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -32,7 +33,6 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 	cloudprovider "k8s.io/cloud-provider"
-	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -179,23 +179,37 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelMultiSLB), fun
 		Expect(lbNames.Has(clusterName)).To(BeTrue())
 	})
 
-	It("should arrange local services", func() {
+	DescribeTable("should update local service backend pools when scaling and remove only the deleted service's pools", func(isInternal bool) {
+		var annotations map[string]string
+		if isInternal {
+			annotations = serviceAnnotationLoadBalancerInternalTrue
+		}
+
 		By("Creating a local service")
-		svc := utils.CreateLoadBalancerServiceManifest(testServiceName, nil, labels, ns.Name, ports)
+		svc := utils.CreateLoadBalancerServiceManifest(testServiceName, annotations, labels, ns.Name, ports)
 		svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
-		_, err := cs.CoreV1().Services(ns.Name).Create(context.TODO(), svc, metav1.CreateOptions{})
+		svc, err := cs.CoreV1().Services(ns.Name).Create(context.TODO(), svc, metav1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		ips, err := utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, testServiceName, []*string{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(len(ips)).NotTo(BeZero())
+		var lbName, lbGUID string
+		rg := tc.GetResourceGroup()
+		if isInternal {
+			lb := getAzureInternalLoadBalancerFromPrivateIP(tc, ips[0], rg)
+			lbName, lbGUID = ptr.Deref(lb.Name, ""), ptr.Deref(lb.Properties.ResourceGUID, "")
+		} else {
+			lb := getAzureLoadBalancerFromPIP(tc, ips[0], rg, rg)
+			lbName, lbGUID = ptr.Deref(lb.Name, ""), ptr.Deref(lb.Properties.ResourceGUID, "")
+		}
+		Expect(lbName).NotTo(BeEmpty())
+		Expect(lbGUID).NotTo(BeEmpty(), "Load balancer %s should have a resource GUID", lbName)
 
-		nodeNames, err := getDeploymentPodsNodeNames(cs, ns.Name, testDeploymentName)
+		servicePoolNames, err := waitForLocalServiceBackendPoolsToExist(tc, lbName, svc)
 		Expect(err).NotTo(HaveOccurred())
-		By(fmt.Sprintf("Checking the node count in the local service backend pool to equal %d", len(nodeNames)))
-		clusterName := os.Getenv("CLUSTER_NAME")
-		Expect(err).NotTo(HaveOccurred())
-		expectedBPName := fmt.Sprintf("%s-%s", svc.Namespace, svc.Name)
-		err = checkNodeCountInBackendPoolByServiceIPs(tc, clusterName, expectedBPName, ips, len(nodeNames))
+
+		By("Checking that the local service backend pools contain exactly the deployment nodes' internal IPs")
+		err = waitForLocalServiceBackendPoolsToMatchNodeIPs(cs, tc, deployment, lbName, svc)
 		Expect(err).NotTo(HaveOccurred())
 
 		By("Scaling the deployment to 3 replicas and then to 1")
@@ -206,48 +220,29 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelMultiSLB), fun
 		_, err = cs.AppsV1().Deployments(ns.Name).Update(context.Background(), deployment, metav1.UpdateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 
-		err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, false, func(ctx context.Context) (bool, error) {
-			if err := checkNodeCountInBackendPoolByServiceIPs(tc, clusterName, expectedBPName, ips, 1); err != nil {
-				if strings.Contains(err.Error(), "expected node count") {
-					utils.Logf("Waiting for the node count in the backend pool to equal 1")
-					return false, nil
-				}
-				return false, err
-			}
-			return true, nil
-		})
+		err = waitForLocalServiceBackendPoolsToMatchNodeIPs(cs, tc, deployment, lbName, svc)
 		Expect(err).NotTo(HaveOccurred())
 
 		By("Scaling the deployment to 5")
 		deployment.Spec.Replicas = ptr.To(int32(5))
 		_, err = cs.AppsV1().Deployments(ns.Name).Update(context.Background(), deployment, metav1.UpdateOptions{})
 		Expect(err).NotTo(HaveOccurred())
-		nodeNames, err = getDeploymentPodsNodeNames(cs, ns.Name, testDeploymentName)
-		Expect(err).NotTo(HaveOccurred())
-		err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, false, func(ctx context.Context) (bool, error) {
-			if err := checkNodeCountInBackendPoolByServiceIPs(tc, clusterName, expectedBPName, ips, len(nodeNames)); err != nil {
-				if strings.Contains(err.Error(), "expected node count") {
-					utils.Logf("Waiting for the node count in the backend pool to equal %d", len(nodeNames))
-					return false, nil
-				}
-				return false, err
-			}
-			return true, nil
-		})
+		err = waitForLocalServiceBackendPoolsToMatchNodeIPs(cs, tc, deployment, lbName, svc)
 		Expect(err).NotTo(HaveOccurred())
 
+		clusterName := os.Getenv("CLUSTER_NAME")
 		for _, policy := range []v1.ServiceExternalTrafficPolicy{
 			v1.ServiceExternalTrafficPolicyCluster,
 			v1.ServiceExternalTrafficPolicyLocal,
 		} {
 			By(fmt.Sprintf("Changing ExternalTrafficPolicy of the service to %s", policy))
 			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				svc, err = cs.CoreV1().Services(ns.Name).Get(context.Background(), testServiceName, metav1.GetOptions{})
+				current, err := cs.CoreV1().Services(ns.Name).Get(context.Background(), svc.Name, metav1.GetOptions{})
 				if err != nil {
 					return err
 				}
-				svc.Spec.ExternalTrafficPolicy = policy
-				_, err = cs.CoreV1().Services(ns.Name).Update(context.Background(), svc, metav1.UpdateOptions{})
+				current.Spec.ExternalTrafficPolicy = policy
+				_, err = cs.CoreV1().Services(ns.Name).Update(context.Background(), current, metav1.UpdateOptions{})
 				return err
 			})
 			Expect(err).NotTo(HaveOccurred())
@@ -258,78 +253,103 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelMultiSLB), fun
 				By("Checking local service backend pools are recreated with node IPs and the service's load-balancing rules reference them")
 			}
 			Eventually(func(g Gomega) {
-				expectedNodeIPs := map[v1.IPFamily][]string{}
-				if policy == v1.ServiceExternalTrafficPolicyLocal {
-					currentNodeNames, err := getDeploymentPodsNodeNames(cs, ns.Name, testDeploymentName)
-					g.Expect(err).NotTo(HaveOccurred())
-					for nodeName := range currentNodeNames {
-						node, err := cs.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
-						g.Expect(err).NotTo(HaveOccurred())
-						for _, address := range node.Status.Addresses {
-							if address.Type != v1.NodeInternalIP {
-								continue
-							}
-							family := v1.IPv4Protocol
-							if utilnet.IsIPv6String(address.Address) {
-								family = v1.IPv6Protocol
-							}
-							expectedNodeIPs[family] = append(expectedNodeIPs[family], address.Address)
-						}
+				lb, err := tc.GetLoadBalancer(rg, lbName)
+				g.Expect(err).NotTo(HaveOccurred())
+				poolIDs := sets.New[string]()
+				for _, pool := range lb.Properties.BackendAddressPools {
+					if policy == v1.ServiceExternalTrafficPolicyCluster {
+						g.Expect(servicePoolNames.Has(strings.ToLower(ptr.Deref(pool.Name, "")))).To(BeFalse())
 					}
+					poolIDs.Insert(strings.ToLower(ptr.Deref(pool.ID, "")))
 				}
-				for _, svcIP := range ips {
-					lb := getAzureLoadBalancerFromPIP(tc, svcIP, tc.GetResourceGroup(), tc.GetResourceGroup())
-					poolIDs := sets.New[string]()
-					for _, pool := range lb.Properties.BackendAddressPools {
-						poolName := ptr.Deref(pool.Name, "")
-						localIPv4 := strings.EqualFold(poolName, expectedBPName)
-						localIPv6 := strings.EqualFold(poolName, expectedBPName+"-"+consts.IPVersionIPv6String)
-						if policy == v1.ServiceExternalTrafficPolicyCluster {
-							g.Expect(localIPv4 || localIPv6).To(BeFalse())
-						} else if localIPv4 || localIPv6 {
-							family := v1.IPv4Protocol
-							if localIPv6 {
-								family = v1.IPv6Protocol
-							}
-							var actualIPs []string
-							for _, address := range pool.Properties.LoadBalancerBackendAddresses {
-								actualIPs = append(actualIPs, ptr.Deref(address.Properties.IPAddress, ""))
-							}
-							g.Expect(actualIPs).To(ConsistOf(expectedNodeIPs[family]))
-						}
-						poolIDs.Insert(strings.ToLower(ptr.Deref(pool.ID, "")))
-					}
 
-					ruleCount := 0
-					for _, rule := range lb.Properties.LoadBalancingRules {
-						ruleName := ptr.Deref(rule.Name, "")
-						if !strings.HasPrefix(ruleName, cloudprovider.DefaultLoadBalancerName(svc)+"-") {
-							continue
-						}
-						suffix := ""
-						if strings.HasSuffix(strings.ToLower(ruleName), "-"+consts.IPVersionIPv6StringLower) {
-							suffix = "-" + consts.IPVersionIPv6String
-						}
-						sharedPoolID := strings.ToLower(fmt.Sprintf("%s/backendAddressPools/%s%s", ptr.Deref(lb.ID, ""), clusterName, suffix))
-						g.Expect(poolIDs.Has(sharedPoolID)).To(BeTrue())
-						expectedPoolID := sharedPoolID
-						if policy == v1.ServiceExternalTrafficPolicyLocal {
-							expectedPoolID = strings.ToLower(fmt.Sprintf("%s/backendAddressPools/%s%s", ptr.Deref(lb.ID, ""), expectedBPName, suffix))
-						}
-						g.Expect(rule.Properties.BackendAddressPool).NotTo(BeNil())
-						g.Expect(strings.ToLower(ptr.Deref(rule.Properties.BackendAddressPool.ID, ""))).To(Equal(expectedPoolID))
-						g.Expect(poolIDs.Has(expectedPoolID)).To(BeTrue())
-						ruleCount++
+				ruleCount := 0
+				for _, rule := range lb.Properties.LoadBalancingRules {
+					ruleName := ptr.Deref(rule.Name, "")
+					if !strings.HasPrefix(ruleName, cloudprovider.DefaultLoadBalancerName(svc)+"-") {
+						continue
 					}
-					g.Expect(ruleCount).To(BeNumerically(">", 0))
+					suffix := ""
+					if (len(svc.Spec.IPFamilies) == 1 && svc.Spec.IPFamilies[0] == v1.IPv6Protocol) ||
+						strings.HasSuffix(strings.ToLower(ruleName), "-"+consts.IPVersionIPv6StringLower) {
+						suffix = "-" + consts.IPVersionIPv6String
+					}
+					sharedPoolID := strings.ToLower(fmt.Sprintf("%s/backendAddressPools/%s%s", ptr.Deref(lb.ID, ""), clusterName, suffix))
+					g.Expect(poolIDs.Has(sharedPoolID)).To(BeTrue())
+					expectedPoolID := sharedPoolID
+					if policy == v1.ServiceExternalTrafficPolicyLocal {
+						expectedPoolID = strings.ToLower(fmt.Sprintf("%s/backendAddressPools/%s-%s%s", ptr.Deref(lb.ID, ""), svc.Namespace, svc.Name, suffix))
+					}
+					g.Expect(rule.Properties.BackendAddressPool).NotTo(BeNil())
+					g.Expect(strings.ToLower(ptr.Deref(rule.Properties.BackendAddressPool.ID, ""))).To(Equal(expectedPoolID))
+					g.Expect(poolIDs.Has(expectedPoolID)).To(BeTrue())
+					ruleCount++
 				}
+				g.Expect(ruleCount).To(Equal(len(svc.Spec.IPFamilies) * len(svc.Spec.Ports)))
 			}, 5*time.Minute, 5*time.Second).Should(Succeed())
+			if policy == v1.ServiceExternalTrafficPolicyLocal {
+				err = waitForLocalServiceBackendPoolsToMatchNodeIPs(cs, tc, deployment, lbName, svc)
+				Expect(err).NotTo(HaveOccurred())
+			}
 
 			By(fmt.Sprintf("Checking service connectivity after changing ExternalTrafficPolicy to %s", policy))
-			_, err = utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, testServiceName, []*string{})
+			_, err = utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, svc.Name, ips)
 			Expect(err).NotTo(HaveOccurred())
 		}
-	})
+
+		By(fmt.Sprintf("Creating another local service on load balancer %s", lbName))
+		otherService := utils.CreateLoadBalancerServiceManifest(testServiceName+"-other", annotations, labels, ns.Name, []v1.ServicePort{{
+			Port:       serverPort + 1,
+			TargetPort: intstr.FromInt(serverPort),
+		}})
+		lbConfigName := lbName
+		if isInternal {
+			lbConfigName = strings.TrimSuffix(lbName, consts.InternalLoadBalancerNameSuffix)
+		}
+		otherService.Annotations[consts.ServiceAnnotationLoadBalancerConfigurations] = lbConfigName
+		otherService.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+		otherService, err = cs.CoreV1().Services(ns.Name).Create(context.TODO(), otherService, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.WaitServiceExposure(cs, ns.Name, otherService.Name, nil)
+		Expect(err).NotTo(HaveOccurred())
+		otherServicePoolNames, err := waitForLocalServiceBackendPoolsToExist(tc, lbName, otherService)
+		Expect(err).NotTo(HaveOccurred())
+		err = waitForLocalServiceBackendPoolsToMatchNodeIPs(cs, tc, deployment, lbName, otherService)
+		Expect(err).NotTo(HaveOccurred())
+
+		By(fmt.Sprintf("Deleting local service %s and checking that its backend pools are removed", otherService.Name))
+		err = utils.DeleteService(cs, ns.Name, otherService.Name)
+		Expect(err).NotTo(HaveOccurred())
+		err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
+			updatedLB, err := tc.GetLoadBalancer(tc.GetResourceGroup(), lbName)
+			if err != nil {
+				return false, err
+			}
+			Expect(ptr.Deref(updatedLB.Properties.ResourceGUID, "")).To(Equal(lbGUID), "Load balancer %s should not be replaced", lbName)
+			poolNames := sets.New[string]()
+			for _, pool := range updatedLB.Properties.BackendAddressPools {
+				poolNames.Insert(strings.ToLower(ptr.Deref(pool.Name, "")))
+			}
+			if missingPools := servicePoolNames.Difference(poolNames); missingPools.Len() > 0 {
+				return false, fmt.Errorf("load balancer %s is missing backend pools %v for service %s after deleting service %s", lbName, sets.List(missingPools), svc.Name, otherService.Name)
+			}
+			if stalePools := otherServicePoolNames.Intersection(poolNames); stalePools.Len() > 0 {
+				utils.Logf("Waiting for backend pools %v to be removed from load balancer %s after deleting service %s", sets.List(stalePools), lbName, otherService.Name)
+				return false, nil
+			}
+			return true, nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		By(fmt.Sprintf("Checking local service %s's backend pools and connectivity", svc.Name))
+		err = waitForLocalServiceBackendPoolsToMatchNodeIPs(cs, tc, deployment, lbName, svc)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.WaitServiceExposureAndValidateConnectivity(cs, tc.IPFamily, ns.Name, testServiceName, ips)
+		Expect(err).NotTo(HaveOccurred())
+	},
+		Entry("external", false),
+		Entry("internal", true),
+	)
 
 	DescribeTable("should migrate services and remove their frontends from the previous load balancer",
 		func(isInternal bool, policy v1.ServiceExternalTrafficPolicy) {
@@ -1361,59 +1381,169 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelMultiSLB), fun
 	})
 })
 
-// getDeploymentPodsNodeNames returns the node names of the pods in the deployment created in BeforeEach.
-func getDeploymentPodsNodeNames(kubeClient clientset.Interface, namespace, deploymentName string) (map[string]bool, error) {
-	var (
-		podList *v1.PodList
-		res     = make(map[string]bool)
-		err     error
-	)
-	err = wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, false, func(ctx context.Context) (bool, error) {
-		podList, err = kubeClient.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{})
+func getLocalServiceIPFamiliesByPoolName(service *v1.Service) map[string]v1.IPFamily {
+	ipFamilyByPoolName := make(map[string]v1.IPFamily, len(service.Spec.IPFamilies))
+	for _, family := range service.Spec.IPFamilies {
+		name := strings.ToLower(service.Namespace + "-" + service.Name)
+		if family == v1.IPv6Protocol {
+			name += "-" + consts.IPVersionIPv6StringLower
+		}
+		ipFamilyByPoolName[name] = family
+	}
+	return ipFamilyByPoolName
+}
+
+func waitForLocalServiceBackendPoolsToExist(tc *utils.AzureTestClient, lbName string, service *v1.Service) (sets.Set[string], error) {
+	poolNames := sets.KeySet(getLocalServiceIPFamiliesByPoolName(service))
+	if poolNames.Len() == 0 {
+		return nil, fmt.Errorf("service %s/%s has no IP families", service.Namespace, service.Name)
+	}
+	err := wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
+		lb, err := tc.GetLoadBalancer(tc.GetResourceGroup(), lbName)
 		if err != nil {
 			return false, err
 		}
-		for _, pod := range podList.Items {
-			if strings.HasPrefix(pod.Name, deploymentName) {
-				if pod.Spec.NodeName == "" {
-					utils.Logf("Waiting for pod %s to be running", pod.Name)
-					return false, nil
-				}
-				utils.Logf("Pod %s is running on node %s", pod.Name, pod.Spec.NodeName)
-				res[pod.Spec.NodeName] = true
-			}
+		missing := poolNames.Clone()
+		for _, pool := range lb.Properties.BackendAddressPools {
+			missing.Delete(strings.ToLower(ptr.Deref(pool.Name, "")))
+		}
+		if missing.Len() > 0 {
+			utils.Logf("Waiting for backend pools %v to exist on load balancer %s", sets.List(missing), lbName)
+			return false, nil
 		}
 		return true, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	return res, nil
+	return poolNames, nil
 }
 
-func checkNodeCountInBackendPoolByServiceIPs(tc *utils.AzureTestClient, expectedLBName, bpName string, svcIPs []*string, expectedCount int) error {
-	for _, svcIP := range svcIPs {
-		lb := getAzureLoadBalancerFromPIP(tc, svcIP, tc.GetResourceGroup(), tc.GetResourceGroup())
-		lbName := ptr.Deref(lb.Name, "")
-		if !strings.EqualFold(lbName, expectedLBName) {
-			return fmt.Errorf("expected load balancer name %s, actual %s", expectedLBName, lbName)
+// getNodeIPsForReadyDeploymentPods returns the internal IPs of nodes hosting the deployment's pods, grouped by IP family.
+// If the deployment is still scaling or its pods are not ready, deploymentPodsReady is false without an error.
+func getNodeIPsForReadyDeploymentPods(ctx context.Context, kubeClient clientset.Interface, namespace string, deployment *appsv1.Deployment, requestedIPFamilies sets.Set[v1.IPFamily]) (deploymentNodeIPsByFamily map[v1.IPFamily]sets.Set[netip.Addr], deploymentPodsReady bool, err error) {
+	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+	if err != nil {
+		return nil, false, err
+	}
+	pods, err := kubeClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return nil, false, err
+	}
+	nodeNames := sets.New[string]()
+	readyPods := 0
+	for _, pod := range pods.Items {
+		if pod.Status.Phase == v1.PodFailed || pod.Status.Phase == v1.PodSucceeded {
+			continue
 		}
+		if pod.DeletionTimestamp != nil {
+			utils.Logf("Waiting for terminating deployment pod %s to be deleted", pod.Name)
+			return nil, false, nil
+		}
+		ready := false
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == v1.PodReady && condition.Status == v1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		if pod.Spec.NodeName == "" || !ready {
+			utils.Logf("Waiting for deployment pod %s to be scheduled and ready: node %q, ready %t", pod.Name, pod.Spec.NodeName, ready)
+			return nil, false, nil
+		}
+		readyPods++
+		nodeNames.Insert(pod.Spec.NodeName)
+	}
+	if expectedReplicas := int(ptr.Deref(deployment.Spec.Replicas, 1)); readyPods != expectedReplicas {
+		utils.Logf("Waiting for deployment %s to have %d ready pods, found %d", deployment.Name, expectedReplicas, readyPods)
+		return nil, false, nil
+	}
 
-		var found bool
-		for _, bp := range lb.Properties.BackendAddressPools {
-			if strings.HasPrefix(strings.ToLower(ptr.Deref(bp.Name, "")), strings.ToLower(bpName)) {
-				found = true
+	deploymentNodeIPsByFamily = make(map[v1.IPFamily]sets.Set[netip.Addr], len(requestedIPFamilies))
+	for family := range requestedIPFamilies {
+		deploymentNodeIPsByFamily[family] = sets.New[netip.Addr]()
+	}
+	for nodeName := range nodeNames {
+		node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			return nil, false, err
+		}
+		nodeInternalIPByFamily := make(map[v1.IPFamily]netip.Addr, len(requestedIPFamilies))
+		for _, address := range node.Status.Addresses {
+			if len(nodeInternalIPByFamily) == len(requestedIPFamilies) {
+				break
 			}
-			if len(bp.Properties.LoadBalancerBackendAddresses) != expectedCount {
-				return fmt.Errorf("expected node count %d, actual %d", expectedCount, len(bp.Properties.LoadBalancerBackendAddresses))
+			if address.Type != v1.NodeInternalIP {
+				continue
+			}
+			ip, err := netip.ParseAddr(address.Address)
+			if err != nil {
+				return nil, false, fmt.Errorf("invalid internal IP on node %s: %w", nodeName, err)
+			}
+			family := v1.IPv4Protocol
+			if ip.Is6() {
+				family = v1.IPv6Protocol
+			}
+			if requestedIPFamilies.Has(family) && !nodeInternalIPByFamily[family].IsValid() {
+				nodeInternalIPByFamily[family] = ip
 			}
 		}
-		if !found {
-			return fmt.Errorf("cannot find backend pool %s in load balancer %s", bpName, lbName)
+		for family, nodeIPs := range deploymentNodeIPsByFamily {
+			nodeIP, ok := nodeInternalIPByFamily[family]
+			if !ok {
+				return nil, false, fmt.Errorf("node %s has no %s internal IP", nodeName, family)
+			}
+			if nodeIPs.Has(nodeIP) {
+				return nil, false, fmt.Errorf("node %s shares internal IP %s with another deployment node", nodeName, nodeIP)
+			}
+			nodeIPs.Insert(nodeIP)
 		}
 	}
-	return nil
+	return deploymentNodeIPsByFamily, true, nil
+}
+
+// waitForLocalServiceBackendPoolsToMatchNodeIPs waits for the Service's existing pools to contain exactly the deployment's node IPs for each family.
+func waitForLocalServiceBackendPoolsToMatchNodeIPs(kubeClient clientset.Interface, tc *utils.AzureTestClient, deployment *appsv1.Deployment, lbName string, service *v1.Service) error {
+	ipFamilyByPoolName := getLocalServiceIPFamiliesByPoolName(service)
+	requestedIPFamilies := sets.New(service.Spec.IPFamilies...)
+	return wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
+		deploymentNodeIPsByFamily, deploymentPodsReady, err := getNodeIPsForReadyDeploymentPods(ctx, kubeClient, service.Namespace, deployment, requestedIPFamilies)
+		if err != nil || !deploymentPodsReady {
+			return false, err
+		}
+		lb, err := tc.GetLoadBalancer(tc.GetResourceGroup(), lbName)
+		if err != nil {
+			return false, err
+		}
+		missing := sets.KeySet(ipFamilyByPoolName)
+		for _, pool := range lb.Properties.BackendAddressPools {
+			missing.Delete(strings.ToLower(ptr.Deref(pool.Name, "")))
+		}
+		if missing.Len() > 0 {
+			return false, fmt.Errorf("load balancer %s is missing backend pools %v for service %s/%s", lbName, sets.List(missing), service.Namespace, service.Name)
+		}
+		for _, pool := range lb.Properties.BackendAddressPools {
+			name := strings.ToLower(ptr.Deref(pool.Name, ""))
+			family, ok := ipFamilyByPoolName[name]
+			if !ok {
+				continue
+			}
+			expectedNodeIPs := deploymentNodeIPsByFamily[family]
+			backendPoolIPs := sets.New[netip.Addr]()
+			for _, address := range pool.Properties.LoadBalancerBackendAddresses {
+				ip, err := netip.ParseAddr(ptr.Deref(address.Properties.IPAddress, ""))
+				if err != nil {
+					return false, fmt.Errorf("invalid backend IP in pool %s: %w", name, err)
+				}
+				backendPoolIPs.Insert(ip)
+			}
+			if !backendPoolIPs.Equal(expectedNodeIPs) || len(pool.Properties.LoadBalancerBackendAddresses) != expectedNodeIPs.Len() {
+				utils.Logf("Waiting for backend pool %s on load balancer %s to contain node IPs %v, found %v (%d addresses)", name, lbName, expectedNodeIPs.UnsortedList(), backendPoolIPs.UnsortedList(), len(pool.Properties.LoadBalancerBackendAddresses))
+				return false, nil
+			}
+		}
+		return true, nil
+	})
 }
 
 func getLBsFromPublicIPs(tc *utils.AzureTestClient, pips []*string) sets.Set[string] {
