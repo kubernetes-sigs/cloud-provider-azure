@@ -14,7 +14,7 @@
 
 # syntax=docker/dockerfile:1
 
-FROM --platform=linux/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.26.11-1-bookworm@sha256:48cd54a65cca33bf662036d6be40fb7e3bb237807dc636fb31e42fadea669133 AS builder
+FROM --platform=linux/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.26.11-1-bookworm@sha256:a0422d720cc2db8c3dfbae6ada34d17d984474de67b37e78ebcfadde964c758e AS builder
 
 ARG ENABLE_GIT_COMMAND=true
 ARG GOEXPERIMENT
