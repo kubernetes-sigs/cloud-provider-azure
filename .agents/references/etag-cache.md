@@ -120,8 +120,7 @@ if strings.Contains(strings.ToLower(retryErrorMessage), consts.OperationCanceled
 
 ## NIC Update-Only Writes
 
-CCM only updates existing node NICs. Classic load-balancer NIC writes go through
-`Cloud.updateInterface` in `pkg/provider/azure_interface_repo.go`, which sets
+CCM only updates existing node NICs. Classic load-balancer NIC writes set
 `If-Match: *` through the Azure SDK request context. This includes adding and
 removing backend-pool membership for standalone and VMSS Flex nodes. If a VM
 deletion removes the NIC after CCM reads it, NRP rejects the delayed PUT with
