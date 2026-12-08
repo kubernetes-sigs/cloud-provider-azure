@@ -243,8 +243,12 @@ func groupNICRemovalsByPoolIDs(poolsWithIPConfigsToRemove []*armnetwork.BackendA
 			continue
 		}
 
+		otherPool := poolsWithIPConfigsToRemove[0]
+		if i == 0 {
+			otherPool = poolsWithIPConfigsToRemove[1]
+		}
 		nicIDsToRemoveFromOtherFamily := utilsets.NewString()
-		for _, config := range poolsWithIPConfigsToRemove[1-i].Properties.BackendIPConfigurations {
+		for _, config := range otherPool.Properties.BackendIPConfigurations {
 			nicIDsToRemoveFromOtherFamily.Insert(getResourceIDPrefix(ptr.Deref(config.ID, "")))
 		}
 		var configsForSinglePoolRemoval, configsForIPv4AndIPv6Removal []*armnetwork.InterfaceIPConfiguration
