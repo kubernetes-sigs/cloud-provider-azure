@@ -120,7 +120,7 @@ type Cloud struct {
 	// routeCIDRs holds cache for route CIDRs.
 	routeCIDRs map[string]string
 
-	// regionZonesMap stores all available zones for the subscription by region
+	// regionZonesMap stores supported public-IP zones for the network subscription by region.
 	regionZonesMap   map[string][]string
 	refreshZonesLock sync.RWMutex
 

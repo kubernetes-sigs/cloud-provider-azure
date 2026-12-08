@@ -7,6 +7,17 @@ implementing the cloud provider interface. It produces three binaries:
 - **cloud-node-manager**: runs on each node and manages node-level cloud operations
 - **acr-credential-provider**: provides Azure Container Registry credentials
 
+## Load Balancer Availability Zones
+
+New Standard public IPs use the network subscription's
+`Microsoft.Network/publicIPAddresses` zone mappings, not VM zone capabilities.
+The zone repository normalizes region names and the provider caches complete
+snapshots, including successful empty results, with periodic refresh.
+
+New internal load-balancer frontends omit explicit zones and leave zone placement
+and redundancy to Azure. Reconciliation preserves existing frontend zone
+assignments. Internal frontends do not perform zone discovery.
+
 ## Layout
 
 ```text
