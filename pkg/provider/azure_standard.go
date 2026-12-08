@@ -784,8 +784,8 @@ func (as *availabilitySet) GetNodeVMSetName(ctx context.Context, node *v1.Node) 
 
 // GetPrimaryInterface gets machine primary network interface by node name.
 func (as *availabilitySet) GetPrimaryInterface(ctx context.Context, nodeName string) (*armnetwork.Interface, error) {
-	nic, _, err := as.getPrimaryInterfaceWithVMSet(ctx, nodeName, "")
-	return nic, err
+	nicInfo, err := as.getPrimaryInterfaceWithVMSet(ctx, nodeName, "")
+	return nicInfo.nic, err
 }
 
 // extractResourceGroupByNicID extracts the resource group name by nicID.
@@ -798,28 +798,34 @@ func extractResourceGroupByNicID(nicID string) (string, error) {
 	return matches[1], nil
 }
 
+type primaryNICInfo struct {
+	nic               *armnetwork.Interface
+	resourceGroup     string
+	availabilitySetID string
+}
+
 // getPrimaryInterfaceWithVMSet gets machine primary network interface by node name and vmSet.
-func (as *availabilitySet) getPrimaryInterfaceWithVMSet(ctx context.Context, nodeName, vmSetName string) (*armnetwork.Interface, string, error) {
+func (as *availabilitySet) getPrimaryInterfaceWithVMSet(ctx context.Context, nodeName, vmSetName string) (primaryNICInfo, error) {
 	logger := log.FromContextOrBackground(ctx).WithName("getPrimaryInterfaceWithVMSet")
 	var machine *armcompute.VirtualMachine
 
 	machine, err := as.GetVirtualMachineWithRetry(ctx, types.NodeName(nodeName), azcache.CacheReadTypeDefault)
 	if err != nil {
 		logger.V(2).Info("abort backoff", "nodeName", nodeName, "vmSetName", vmSetName)
-		return nil, "", err
+		return primaryNICInfo{}, err
 	}
 
 	primaryNicID, err := getPrimaryInterfaceID(machine)
 	if err != nil {
-		return nil, "", err
+		return primaryNICInfo{}, err
 	}
 	nicName, err := getLastSegment(primaryNicID, "/")
 	if err != nil {
-		return nil, "", err
+		return primaryNICInfo{}, err
 	}
 	nodeResourceGroup, err := as.GetNodeResourceGroup(nodeName)
 	if err != nil {
-		return nil, "", err
+		return primaryNICInfo{}, err
 	}
 
 	// Check availability set name. Note that vmSetName is empty string when getting
@@ -835,27 +841,27 @@ func (as *availabilitySet) getPrimaryInterfaceWithVMSet(ctx context.Context, nod
 		expectedAvailabilitySetID := as.getAvailabilitySetID(nodeResourceGroup, vmSetName)
 		if machine.Properties.AvailabilitySet == nil || !strings.EqualFold(*machine.Properties.AvailabilitySet.ID, expectedAvailabilitySetID) {
 			logger.V(3).Info("nic is not in the availabilitySet", "nic", nicName, "availabilitySet", vmSetName)
-			return nil, "", errNotInVMSet
+			return primaryNICInfo{}, errNotInVMSet
 		}
 	}
 
 	nicResourceGroup, err := extractResourceGroupByNicID(primaryNicID)
 	if err != nil {
-		return nil, "", err
+		return primaryNICInfo{}, err
 	}
 
 	ctx, cancel := getContextWithCancel()
 	defer cancel()
 	nic, rerr := as.ComputeClientFactory.GetInterfaceClient().Get(ctx, nicResourceGroup, nicName, nil)
 	if rerr != nil {
-		return nil, "", rerr
+		return primaryNICInfo{}, wrapNICNotFound(rerr)
 	}
 
 	var availabilitySetID string
 	if machine.Properties != nil && machine.Properties.AvailabilitySet != nil {
 		availabilitySetID = ptr.Deref(machine.Properties.AvailabilitySet.ID, "")
 	}
-	return nic, availabilitySetID, nil
+	return primaryNICInfo{nic: nic, resourceGroup: nicResourceGroup, availabilitySetID: availabilitySetID}, nil
 }
 
 // EnsureHostInPool ensures the given VM's Primary NIC's Primary IP Configuration is
@@ -864,7 +870,7 @@ func (as *availabilitySet) EnsureHostInPool(ctx context.Context, service *v1.Ser
 	logger := log.FromContextOrBackground(ctx).WithName("EnsureHostInPool")
 	vmName := mapNodeNameToVMName(nodeName)
 	serviceName := getServiceName(service)
-	nic, _, err := as.getPrimaryInterfaceWithVMSet(ctx, vmName, vmSetName)
+	nicInfo, err := as.getPrimaryInterfaceWithVMSet(ctx, vmName, vmSetName)
 	if err != nil {
 		if errors.Is(err, errNotInVMSet) {
 			logger.V(3).Info("skips node because it is not in the vmSet", "node", nodeName, "vmSet", vmSetName)
@@ -875,6 +881,7 @@ func (as *availabilitySet) EnsureHostInPool(ctx context.Context, service *v1.Ser
 		return "", "", "", nil, err
 	}
 
+	nic := nicInfo.nic
 	if nic != nil && nic.Properties != nil && nic.Properties.ProvisioningState != nil && *nic.Properties.ProvisioningState == armnetwork.ProvisioningStateFailed {
 		klog.Warningf("EnsureHostInPool skips node %s because its primary nic %s is in Failed state", nodeName, *nic.Name)
 		return "", "", "", nil, nil
@@ -1026,15 +1033,15 @@ func (as *availabilitySet) EnsureBackendPoolDeleted(ctx context.Context, service
 	nicUpdaters := make([]func() error, 0)
 	allErrs := make([]error, 0)
 
-	ipconfigPrefixToNicMap := map[string]*armnetwork.Interface{} // ipconfig prefix -> nic
+	ipconfigPrefixToNicMap := map[string]primaryNICInfo{}
 	for i := range ipConfigurationIDs {
 		ipConfigurationID := ipConfigurationIDs[i]
-		ipConfigIDPrefix := getResourceIDPrefix(ipConfigurationID)
+		ipConfigIDPrefix := strings.ToLower(getResourceIDPrefix(ipConfigurationID))
 		if _, ok := ipconfigPrefixToNicMap[ipConfigIDPrefix]; ok {
 			continue
 		}
 		nodeName, _, err := as.GetNodeNameByIPConfigurationID(ctx, ipConfigurationID)
-		if err != nil && !errors.Is(err, cloudprovider.InstanceNotFound) {
+		if err != nil && !errors.Is(err, cloudprovider.InstanceNotFound) && !errors.Is(err, errNICNotFound) {
 			logger.Error(err, "Failed to GetNodeNameByIPConfigurationID", "ipConfigurationID", ipConfigurationID)
 			allErrs = append(allErrs, err)
 			continue
@@ -1044,8 +1051,12 @@ func (as *availabilitySet) EnsureBackendPoolDeleted(ctx context.Context, service
 		}
 
 		vmName := mapNodeNameToVMName(types.NodeName(nodeName))
-		nic, vmasID, err := as.getPrimaryInterfaceWithVMSet(ctx, vmName, vmSetName)
+		nicInfo, err := as.getPrimaryInterfaceWithVMSet(ctx, vmName, vmSetName)
 		if err != nil {
+			if errors.Is(err, errNICNotFound) {
+				logger.V(2).Info("Skipped backend IP configuration because the node's primary NIC was not found", "nodeName", nodeName, "ipConfigurationID", ipConfigurationID)
+				continue
+			}
 			if errors.Is(err, errNotInVMSet) {
 				logger.V(3).Info("skips node because it is not in the vmSet", "node", nodeName, "vmSet", vmSetName)
 				return false, nil
@@ -1054,6 +1065,7 @@ func (as *availabilitySet) EnsureBackendPoolDeleted(ctx context.Context, service
 			logger.Error(err, "az.VMSet.GetPrimaryInterface.Get() failed", "nodeName", nodeName, "vmName", vmName, "vmSetName", vmSetName)
 			return false, err
 		}
+		nic, vmasID := nicInfo.nic, nicInfo.availabilitySetID
 		vmasName, err := getAvailabilitySetNameByID(vmasID)
 		if err != nil {
 			return false, fmt.Errorf("EnsureBackendPoolDeleted: failed to parse the VMAS ID %s: %w", vmasID, err)
@@ -1071,28 +1083,29 @@ func (as *availabilitySet) EnsureBackendPoolDeleted(ctx context.Context, service
 		}
 
 		if nic.Properties != nil && nic.Properties.IPConfigurations != nil {
-			ipconfigPrefixToNicMap[ipConfigIDPrefix] = nic
+			ipconfigPrefixToNicMap[ipConfigIDPrefix] = nicInfo
 		}
 	}
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(service)
 	isServiceIPv4 := v4Enabled && !v6Enabled
 	var nicUpdated atomic.Bool
-	for k := range ipconfigPrefixToNicMap {
-		nic := ipconfigPrefixToNicMap[k]
+	for _, nicInfo := range ipconfigPrefixToNicMap {
+		nic := nicInfo.nic
 		newIPConfigs := nic.Properties.IPConfigurations
 		for j, ipConf := range newIPConfigs {
-			if isServiceIPv4 && !ptr.Deref(ipConf.Properties.Primary, false) {
-				continue
-			}
 			// To support IPv6 only and dual-stack clusters, all IP configurations
 			// should be checked regardless of primary or not because IPv6 IP configurations
 			// are not marked as primary.
 			if ipConf.Properties.LoadBalancerBackendAddressPools != nil {
 				newLBAddressPools := ipConf.Properties.LoadBalancerBackendAddressPools
 				for k := len(newLBAddressPools) - 1; k >= 0; k-- {
-					pool := newLBAddressPools[k]
+					poolID := ptr.Deref(newLBAddressPools[k].ID, "")
+					// An IPv4-only Service can trigger removal from the shared IPv6 pool.
+					if isServiceIPv4 && !ptr.Deref(ipConf.Properties.Primary, false) && !isBackendPoolIPv6(poolID) {
+						continue
+					}
 					for _, backendPoolID := range backendPoolIDs {
-						if strings.EqualFold(ptr.Deref(pool.ID, ""), backendPoolID) {
+						if strings.EqualFold(poolID, backendPoolID) {
 							newLBAddressPools = append(newLBAddressPools[:k], newLBAddressPools[k+1:]...)
 							break
 						}
@@ -1103,10 +1116,10 @@ func (as *availabilitySet) EnsureBackendPoolDeleted(ctx context.Context, service
 		}
 		nic.Properties.IPConfigurations = newIPConfigs
 		nicUpdaters = append(nicUpdaters, func() error {
-			logger.V(2).Info("begins to CreateOrUpdate for NIC with backendPoolIDs", "resourceGroup", as.ResourceGroup, "nicName", ptr.Deref(nic.Name, ""), "backendPoolIDs", backendPoolIDs)
-			_, rerr := as.updateInterface(ctx, nic)
+			logger.V(2).Info("begins to CreateOrUpdate for NIC with backendPoolIDs", "resourceGroup", nicInfo.resourceGroup, "nicName", ptr.Deref(nic.Name, ""), "backendPoolIDs", backendPoolIDs)
+			_, rerr := as.updateInterfaceInResourceGroup(ctx, nicInfo.resourceGroup, nic)
 			if rerr != nil {
-				logger.Error(rerr, "CreateOrUpdate for NIC failed", "resourceGroup", as.ResourceGroup, "nicName", ptr.Deref(nic.Name, ""))
+				logger.Error(rerr, "CreateOrUpdate for NIC failed", "resourceGroup", nicInfo.resourceGroup, "nicName", ptr.Deref(nic.Name, ""))
 				return rerr
 			}
 			nicUpdated.Store(true)
@@ -1155,7 +1168,7 @@ func (as *availabilitySet) GetNodeNameByIPConfigurationID(ctx context.Context, i
 	}
 	nic, rerr := as.ComputeClientFactory.GetInterfaceClient().Get(ctx, nicResourceGroup, nicName, nil)
 	if rerr != nil {
-		return "", "", fmt.Errorf("GetNodeNameByIPConfigurationID(%s): failed to get interface of name %s: %w", ipConfigurationID, nicName, rerr)
+		return "", "", fmt.Errorf("GetNodeNameByIPConfigurationID(%s): failed to get interface of name %s: %w", ipConfigurationID, nicName, wrapNICNotFound(rerr))
 	}
 	vmID := ""
 	if nic.Properties != nil && nic.Properties.VirtualMachine != nil {
