@@ -766,6 +766,61 @@ func TestGetNodeNameByIPConfigurationID(t *testing.T) {
 	}
 }
 
+func TestGetNodeNameByIPConfigurationIDStandaloneWarmCache(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ss, err := NewTestScaleSet(ctrl)
+	assert.NoError(t, err)
+
+	vmName := "aks-aksmanagedap-d4s1-69vwl-35668088-vm"
+	nicName := "aks-aksmanagedap-d4s1-69vwl-35668088-vmnic-c7ee1387"
+	nicID := fmt.Sprintf("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/%s", nicName)
+	ipConfigID := nicID + "/ipConfigurations/ipconfig1"
+	vmID := fmt.Sprintf("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/%s", vmName)
+
+	napVM := &armcompute.VirtualMachine{
+		Name: ptr.To(vmName),
+		ID:   ptr.To(vmID),
+		Properties: &armcompute.VirtualMachineProperties{
+			ProvisioningState: ptr.To(string(consts.ProvisioningStateSucceeded)),
+			OSProfile: &armcompute.OSProfile{
+				ComputerName: ptr.To(vmName),
+			},
+			NetworkProfile: &armcompute.NetworkProfile{
+				NetworkInterfaces: []*armcompute.NetworkInterfaceReference{
+					{ID: ptr.To(nicID)},
+				},
+			},
+		},
+	}
+	napNIC := &armnetwork.Interface{
+		Name: ptr.To(nicName),
+		ID:   ptr.To(nicID),
+		Properties: &armnetwork.InterfacePropertiesFormat{
+			VirtualMachine: &armnetwork.SubResource{
+				ID: ptr.To(vmID),
+			},
+		},
+	}
+
+	mockVMsClient := ss.ComputeClientFactory.GetVirtualMachineClient().(*mock_virtualmachineclient.MockInterface)
+	// List is called once for nonVmssUniformNodesCache; VM Get is called once and cached by availabilitySet vmCache.
+	mockVMsClient.EXPECT().List(gomock.Any(), "rg").Return([]*armcompute.VirtualMachine{napVM}, nil).Times(1)
+	mockVMsClient.EXPECT().Get(gomock.Any(), "rg", vmName, nil).Return(napVM, nil).Times(1)
+
+	mockNICClient := ss.ComputeClientFactory.GetInterfaceClient().(*mock_interfaceclient.MockInterface)
+	// Warm classifier does 0 NIC GETs; availabilitySet delegate does 1 live NIC GET per lookup.
+	mockNICClient.EXPECT().Get(gomock.Any(), "rg", nicName, nil).Return(napNIC, nil).Times(2)
+
+	for i := 0; i < 2; i++ {
+		nodeName, scaleSetName, err := ss.GetNodeNameByIPConfigurationID(context.TODO(), ipConfigID)
+		assert.NoError(t, err)
+		assert.Equal(t, vmName, nodeName)
+		assert.Equal(t, "", scaleSetName)
+	}
+}
+
 func TestExtractResourceGroupByVMSSNicID(t *testing.T) {
 	vmssNicIDTemplate := "/subscriptions/script/resourceGroups/%s/providers/Microsoft.Compute/virtualMachineScaleSets/%s/virtualMachines/%s/networkInterfaces/nic-0"
 
