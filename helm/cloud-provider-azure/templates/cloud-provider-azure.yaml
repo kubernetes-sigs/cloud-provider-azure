@@ -251,7 +251,11 @@ spec:
             {{- if hasKey .Values.cloudControllerManager "controllerStartInterval" }}
             - "--controller-start-interval={{ .Values.cloudControllerManager.controllerStartInterval }}"
             {{- end }}
+            {{- if hasKey .Values.cloudControllerManager "controllers" }}
+            - "--controllers={{ .Values.cloudControllerManager.controllers }}"
+            {{- else }}
             - "--controllers=*,-cloud-node"
+            {{- end }}
             {{- if hasKey .Values.cloudControllerManager "enableDynamicReloading" }}
             - "--enable-dynamic-reloading={{ .Values.cloudControllerManager.enableDynamicReloading }}"
             {{- end }}
