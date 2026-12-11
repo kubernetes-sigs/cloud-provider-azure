@@ -21,6 +21,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
@@ -78,6 +79,21 @@ func (f *KubernetesServiceFixture) WithNamespace(ns string) *KubernetesServiceFi
 
 func (f *KubernetesServiceFixture) WithName(name string) *KubernetesServiceFixture {
 	f.svc.Name = name
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithUID(uid types.UID) *KubernetesServiceFixture {
+	f.svc.UID = uid
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithPorts(ports ...v1.ServicePort) *KubernetesServiceFixture {
+	f.svc.Spec.Ports = ports
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithExternalTrafficPolicy(policy v1.ServiceExternalTrafficPolicy) *KubernetesServiceFixture {
+	f.svc.Spec.ExternalTrafficPolicy = policy
 	return f
 }
 
