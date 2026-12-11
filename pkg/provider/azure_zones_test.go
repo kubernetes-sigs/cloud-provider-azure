@@ -319,6 +319,59 @@ func TestGetRegionZonesBackoff(t *testing.T) {
 	}
 }
 
+func TestGetRegionZonesBackoffCachesEmptyResult(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		zones map[string][]string
+	}{
+		{name: "nil map"},
+		{name: "empty map", zones: map[string][]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			m := zone.NewMockRepository(ctrl)
+			az := &Cloud{zoneRepo: m}
+			m.EXPECT().ListZones(gomock.Any()).Return(tc.zones, nil).Times(1)
+
+			for range 2 {
+				result, err := az.getRegionZonesBackoff(context.Background(), "eastus2")
+				assert.NoError(t, err)
+				assert.Empty(t, result)
+			}
+		})
+	}
+}
+
+func TestGetRegionZonesBackoffCanceledBeforeLookup(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := zone.NewMockRepository(ctrl)
+	az := &Cloud{zoneRepo: m}
+	m.EXPECT().ListZones(gomock.Any()).Times(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	zones, err := az.getRegionZonesBackoff(ctx, "eastus2")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, zones)
+	assert.Nil(t, az.regionZonesMap)
+}
+
+func TestSyncRegionZonesMapReplacesSnapshot(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := zone.NewMockRepository(ctrl)
+	az := &Cloud{
+		zoneRepo: m,
+		regionZonesMap: map[string][]string{
+			"eastus2": {"1", "2", "3", "4"},
+			"westus":  {"1"},
+		},
+	}
+	m.EXPECT().ListZones(gomock.Any()).
+		Return(map[string][]string{"eastus2": {"1", "2", "3"}}, nil)
+	assert.NoError(t, az.syncRegionZonesMap(context.Background()))
+	assert.Equal(t, map[string][]string{"eastus2": {"1", "2", "3"}}, az.regionZonesMap)
+}
+
 func TestRefreshZones(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

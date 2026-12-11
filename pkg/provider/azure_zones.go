@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	cloudprovider "k8s.io/cloud-provider"
-	"k8s.io/klog/v2"
 
 	azcache "sigs.k8s.io/cloud-provider-azure/pkg/cache"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -48,14 +47,14 @@ func (az *Cloud) refreshZones(ctx context.Context, refreshFunc func(ctx context.
 
 func (az *Cloud) syncRegionZonesMap(ctx context.Context) error {
 	logger := log.FromContextOrBackground(ctx).WithName("syncRegionZonesMap")
-	logger.V(2).Info("starting to fetch all available zones for the subscription", "subscriptionID", az.getNetworkResourceSubscriptionID())
+	logger.V(2).Info("Fetching supported public-IP zones", "subscriptionID", az.getNetworkResourceSubscriptionID())
 	zones, err := az.zoneRepo.ListZones(ctx)
 	if err != nil {
 		return fmt.Errorf("list zones: %w", err)
 	}
 
 	if len(zones) == 0 {
-		klog.Warning("syncRegionZonesMap: empty zone list")
+		logger.V(2).Info("Received empty public-IP zone list")
 	}
 
 	az.updateRegionZonesMap(zones)
@@ -71,6 +70,7 @@ func (az *Cloud) updateRegionZonesMap(zones map[string][]string) {
 		az.regionZonesMap = make(map[string][]string)
 	}
 
+	clear(az.regionZonesMap)
 	for region, z := range zones {
 		az.regionZonesMap[region] = z
 	}
@@ -82,15 +82,16 @@ func (az *Cloud) getRegionZonesBackoff(ctx context.Context, region string) ([]*s
 		// Azure Stack does not support zone at the moment
 		// https://docs.microsoft.com/en-us/azure-stack/user/azure-stack-network-differences?view=azs-2102
 		logger.V(3).Info("Azure Stack does not support Zones at the moment, skipping")
-		return to.SliceOfPtrs(az.regionZonesMap[region]...), nil
+		return nil, nil
 	}
 
-	if len(az.regionZonesMap) != 0 {
-		az.refreshZonesLock.RLock()
-		defer az.refreshZonesLock.RUnlock()
-
-		return to.SliceOfPtrs(az.regionZonesMap[region]...), nil
+	az.refreshZonesLock.RLock()
+	if az.regionZonesMap != nil {
+		zones := to.SliceOfPtrs(az.regionZonesMap[region]...)
+		az.refreshZonesLock.RUnlock()
+		return zones, nil
 	}
+	az.refreshZonesLock.RUnlock()
 
 	logger.V(2).Info("the region-zones map is not initialized successfully, retrying immediately")
 
@@ -101,27 +102,26 @@ func (az *Cloud) getRegionZonesBackoff(ctx context.Context, region string) ([]*s
 	err := wait.ExponentialBackoffWithContext(ctx, az.RequestBackoff(), func(ctx context.Context) (done bool, err error) {
 		zones, innerErr = az.zoneRepo.ListZones(ctx)
 		if innerErr != nil {
-			logger.Error(innerErr, "Failed to list zones")
+			logger.V(4).Info("Could not list public-IP zones", "err", innerErr)
 			return false, nil
 		}
 
 		return true, nil
 	})
 
-	if wait.Interrupted(err) {
-		return []*string{}, innerErr
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if innerErr != nil {
+			return nil, innerErr
+		}
+		return nil, err
 	}
 
 	az.updateRegionZonesMap(zones)
 
-	if len(az.regionZonesMap) != 0 {
-		az.refreshZonesLock.RLock()
-		defer az.refreshZonesLock.RUnlock()
-
-		return to.SliceOfPtrs(az.regionZonesMap[region]...), nil
-	}
-
-	return []*string{}, nil
+	return to.SliceOfPtrs(zones[region]...), nil
 }
 
 // makeZone returns the zone value in format of <region>-<zone-id>.

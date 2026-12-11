@@ -21,12 +21,14 @@ package zone
 
 import (
 	"context"
+	"strings"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/providerclient"
-	fnutil "sigs.k8s.io/cloud-provider-azure/pkg/util/collectionutil"
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
 
 type Repository interface {
+	// ListZones returns supported public-IP zones by normalized region.
 	ListZones(ctx context.Context) (map[string][]string, error)
 }
 
@@ -39,14 +41,33 @@ func NewRepo(client providerclient.Interface) (Repository, error) {
 }
 
 func (r *repo) ListZones(ctx context.Context) (map[string][]string, error) {
-	zones, err := r.client.GetVirtualMachineSupportedZones(ctx)
+	provider, err := r.client.GetProvider(ctx, consts.NetworkProviderNamespace)
 	if err != nil {
 		return nil, err
 	}
 
-	var rv = make(map[string][]string, len(zones))
-	for region, z := range zones {
-		rv[region] = fnutil.Map(func(s *string) string { return *s }, z)
+	rv := make(map[string][]string)
+	for _, resource := range provider.ResourceTypes {
+		if resource == nil || resource.ResourceType == nil ||
+			!strings.EqualFold(*resource.ResourceType, consts.PublicIPAddressResourceType) {
+			continue
+		}
+		for _, mapping := range resource.ZoneMappings {
+			if mapping == nil || mapping.Location == nil {
+				continue
+			}
+			region := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(*mapping.Location), " ", ""))
+			if region == "" {
+				continue
+			}
+			zones := make([]string, 0, len(mapping.Zones))
+			for _, zone := range mapping.Zones {
+				if zone != nil && strings.TrimSpace(*zone) != "" {
+					zones = append(zones, *zone)
+				}
+			}
+			rv[region] = zones
+		}
 	}
 
 	return rv, nil

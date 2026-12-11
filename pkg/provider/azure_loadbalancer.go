@@ -3252,16 +3252,9 @@ func (az *Cloud) getFrontendZones(
 	serviceName, lbFrontendIPConfigName string,
 ) error {
 	logger := log.FromContextOrBackground(ctx).WithName("getFrontendZones")
-	if !isFipChanged { // fetch zone information from API for new frontends
-		// only add zone information for new internal frontend IP configurations for standard load balancer not deployed to an edge zone.
-		location := az.Location
-		zones, err := az.getRegionZonesBackoff(ctx, location)
-		if err != nil {
-			return err
-		}
-		if az.UseStandardLoadBalancer() && len(zones) > 0 && !az.HasExtendedLocation() {
-			fipConfig.Zones = zones
-		}
+	if !isFipChanged {
+		// Azure manages zone redundancy for new internal frontends.
+		fipConfig.Zones = nil
 	} else {
 		if previousZone == nil { // keep the existing zone information for existing frontends
 			logger.V(2).Info("setting zone to nil", "service", serviceName, "lbFrontendIPConfig", lbFrontendIPConfigName)
