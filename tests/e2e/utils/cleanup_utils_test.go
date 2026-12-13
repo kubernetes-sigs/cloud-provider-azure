@@ -14,12 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package network
+package utils
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
+	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
 )
@@ -42,6 +44,7 @@ func TestRunCleanupActions(t *testing.T) {
 			var attempted, reported []string
 			var actions []func()
 			for _, resource := range []string{"service", "ipv6", "ipv4", "resource group"} {
+				resource := resource
 				actions = append(actions, func() {
 					attempted = append(attempted, resource)
 					if testcase.failures[resource] {
@@ -53,40 +56,44 @@ func TestRunCleanupActions(t *testing.T) {
 					}
 				})
 			}
+
+			var logs bytes.Buffer
+			ginkgo.GinkgoWriter.TeeTo(&logs)
+			t.Cleanup(ginkgo.GinkgoWriter.ClearTeeWriters)
 			bodyErr := errors.New("connectivity timeout")
 			var panicValue any
 			func() {
 				defer func() { panicValue = recover() }()
-				defer func() {
-					defer runCleanupActions(actions[1:]...)
-					actions[0]()
-				}()
+				defer RunCleanupActions(&actions)
 				if testcase.bodyFailure {
 					panic(bodyErr)
 				}
 			}()
+
 			assert.Equal(t, []string{"service", "ipv6", "ipv4", "resource group"}, attempted)
 			assert.Len(t, reported, len(testcase.failures))
 			switch {
-			case len(testcase.failures) > 0:
-				// The first failure encountered surfaces; a later cleanup action
-				// must never mask an earlier failure.
-				firstFailure := ""
-				for _, resource := range []string{"service", "ipv6", "ipv4", "resource group"} {
-					if testcase.failures[resource] {
-						firstFailure = resource
-						break
-					}
+			case testcase.bodyFailure:
+				assert.Same(t, bodyErr, panicValue)
+				if len(testcase.failures) > 0 {
+					assert.Contains(t, logs.String(), "ipv6 deletion failed")
 				}
+			case len(testcase.failures) > 0:
 				msg, ok := panicValue.(string)
 				assert.True(t, ok)
-				assert.Contains(t, msg, firstFailure)
-			case testcase.bodyFailure:
-				// With no cleanup failure the in-flight failure propagates unchanged.
-				assert.Same(t, bodyErr, panicValue)
+				assert.Contains(t, msg, firstFailingResource(testcase.failures))
 			default:
 				assert.Nil(t, panicValue)
 			}
 		})
 	}
+}
+
+func firstFailingResource(failures map[string]bool) string {
+	for _, resource := range []string{"service", "ipv6", "ipv4", "resource group"} {
+		if failures[resource] {
+			return resource
+		}
+	}
+	return ""
 }

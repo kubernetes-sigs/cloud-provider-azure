@@ -184,7 +184,7 @@ var _ = Describe("Service with annotation", Label(utils.TestSuiteLabelServiceAnn
 		pipNames, targetIPs := []*string{}, []*string{}
 		deleteFuncs := []func(){}
 		defer func() {
-			runCleanupActions(deleteFuncs...)
+			utils.RunCleanupActions(&deleteFuncs)
 		}()
 		if v4Enabled {
 			targetIP, deleteFunc := createPIP(tc, ipNameBase, false)
@@ -632,7 +632,7 @@ var _ = Describe("Service with annotation", Label(utils.TestSuiteLabelServiceAnn
 		targetIPs1, targetIPs2 := []string{}, []string{}
 		deleteFuncs := []func(){}
 		defer func() {
-			runCleanupActions(deleteFuncs...)
+			utils.RunCleanupActions(&deleteFuncs)
 		}()
 		doPIP := func(isIPv6 bool) {
 			pipName1 := utils.GetNameWithSuffix(pipNameBase1, utils.Suffixes[isIPv6])
@@ -712,7 +712,7 @@ var _ = Describe("Service with annotation", Label(utils.TestSuiteLabelServiceAnn
 
 		v4Enabled, v6Enabled := utils.IfIPFamiliesEnabled(tc.IPFamily)
 		defer func() {
-			runCleanupActions(deleteFuncs...)
+			utils.RunCleanupActions(&deleteFuncs)
 		}()
 		createPIPPrefix := func(isIPv6 bool) {
 			prefixName := utils.GetNameWithSuffix(prefix1NameBase, utils.Suffixes[isIPv6])
@@ -727,8 +727,9 @@ var _ = Describe("Service with annotation", Label(utils.TestSuiteLabelServiceAnn
 			prefixName = utils.GetNameWithSuffix(prefix2NameBase, utils.Suffixes[isIPv6])
 			prefixNames2[isIPv6] = prefixName
 			prefix, err = utils.WaitCreatePIPPrefix(tc, prefixName, tc.GetResourceGroup(), defaultPublicIPPrefix(prefixName, isIPv6))
+			prefixNameToDelete := prefixName
 			deleteFuncs = append(deleteFuncs, func() {
-				Expect(utils.DeletePIPPrefixWithRetry(tc, prefixName)).NotTo(HaveOccurred())
+				Expect(utils.DeletePIPPrefixWithRetry(tc, prefixNameToDelete)).NotTo(HaveOccurred())
 			})
 			Expect(err).NotTo(HaveOccurred())
 			prefixIDs2[isIPv6] = ptr.Deref(prefix.ID, "")
@@ -1395,20 +1396,23 @@ var _ = Describe("Multi-ports service", Label(utils.TestSuiteLabelMultiPorts), f
 			service, err := cs.CoreV1().Services(ns.Name).Create(context.TODO(), service, metav1.CreateOptions{})
 			Expect(err).NotTo(HaveOccurred())
 			var publicIPs []*string
-			defer func() {
+			deleteFuncs := []func(){}
+			defer utils.RunCleanupActions(&deleteFuncs)
+			deleteFuncs = append(deleteFuncs, func() {
 				By("Cleaning up service")
-				err := utils.DeleteService(cs, ns.Name, serviceName)
+				Expect(utils.DeleteService(cs, ns.Name, serviceName)).NotTo(HaveOccurred())
+			})
+			deleteFuncs = append(deleteFuncs, func() {
+				By("Cleaning up service public IPs")
+				pips, err := tc.ListPublicIPs(tc.GetResourceGroup())
 				Expect(err).NotTo(HaveOccurred())
-				for _, ip := range publicIPs {
-					By(fmt.Sprintf("Cleaning up public IP %q", *ip))
-					pip, err := tc.GetPublicIPFromAddress(tc.GetResourceGroup(), ip)
-					Expect(err).NotTo(HaveOccurred())
-					if pip != nil {
-						err = utils.DeletePIPWithRetry(tc, ptr.Deref(pip.Name, ""), tc.GetResourceGroup())
-						Expect(err).NotTo(HaveOccurred())
+				for _, pip := range pips {
+					if ptr.Deref(pip.Tags[consts.ServiceTagKey], "") != ns.Name+"/"+serviceName {
+						continue
 					}
+					Expect(utils.DeletePIPWithRetry(tc, ptr.Deref(pip.Name, ""), tc.GetResourceGroup())).NotTo(HaveOccurred())
 				}
-			}()
+			})
 			utils.PrintCreateSVCSuccessfully(serviceName, ns.Name)
 
 			//wait and get service's public IP Address

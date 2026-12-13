@@ -173,9 +173,7 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelLB), func() {
 		targetIPs := []*string{}
 		ipNames := []string{}
 		deleteFuncs := []func(){}
-		defer func() {
-			runCleanupActions(deleteFuncs...)
-		}()
+		defer utils.RunCleanupActions(&deleteFuncs)
 
 		createBYOPIP := func(isIPv6 bool) {
 			ipName := utils.GetNameWithSuffix(ipNameBase, utils.Suffixes[isIPv6])
@@ -269,7 +267,7 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelLB), func() {
 		targetIPs := []*string{}
 		deleteFuncs := []func(){}
 		defer func() {
-			defer runCleanupActions(deleteFuncs...)
+			defer utils.RunCleanupActions(&deleteFuncs)
 			By("Cleaning up Service")
 			err := utils.DeleteService(cs, ns.Name, testServiceName)
 			Expect(err).NotTo(HaveOccurred())
@@ -315,7 +313,7 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelLB), func() {
 		deleteFuncs := []func(){}
 		defer func() {
 			slices.Reverse(deleteFuncs)
-			defer runCleanupActions(deleteFuncs...)
+			defer utils.RunCleanupActions(&deleteFuncs)
 			By("Cleaning up Service")
 			Expect(utils.DeleteService(cs, ns.Name, testServiceName)).NotTo(HaveOccurred())
 		}()
@@ -441,7 +439,7 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelLB), func() {
 		deleteFuncs := []func(){}
 		v4Enabled, v6Enabled := utils.IfIPFamiliesEnabled(tc.IPFamily)
 		defer func() {
-			defer runCleanupActions(deleteFuncs...)
+			defer utils.RunCleanupActions(&deleteFuncs)
 			By("Cleaning up")
 			err := utils.DeleteService(cs, ns.Name, testServiceName)
 			Expect(err).NotTo(HaveOccurred())
@@ -487,7 +485,7 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelLB), func() {
 		targetIPs := []*string{}
 		deleteFuncs := []func(){}
 		defer func() {
-			runCleanupActions(deleteFuncs...)
+			utils.RunCleanupActions(&deleteFuncs)
 		}()
 		v4Enabled, v6Enabled := utils.IfIPFamiliesEnabled(tc.IPFamily)
 		if v4Enabled {
@@ -883,7 +881,7 @@ var _ = Describe("Ensure LoadBalancer", Label(utils.TestSuiteLabelLB), func() {
 		deleteFuncs := []func(){}
 		defer func() {
 			By("Clean up PIPs")
-			runCleanupActions(deleteFuncs...)
+			utils.RunCleanupActions(&deleteFuncs)
 		}()
 		if v4Enabled {
 			targetIP, deleteFunc := createPIP(tc, ipNameBase, false)
@@ -1026,7 +1024,7 @@ var _ = Describe("EnsureLoadBalancer should not update any resources when servic
 		deleteFuncs := []func(){}
 		defer func() {
 			By("Clean up PIPs")
-			runCleanupActions(deleteFuncs...)
+			utils.RunCleanupActions(&deleteFuncs)
 		}()
 		if v4Enabled {
 			targetIP, deleteFunc := createPIP(tc, ipNameBase, false)
@@ -1095,7 +1093,7 @@ var _ = Describe("EnsureLoadBalancer should not update any resources when servic
 		v4Enabled, v6Enabled := utils.IfIPFamiliesEnabled(tc.IPFamily)
 		deleteFuncs := []func(){}
 		defer func() {
-			runCleanupActions(deleteFuncs...)
+			utils.RunCleanupActions(&deleteFuncs)
 		}()
 		createPIPPrefix := func(isIPv6 bool) {
 			prefixName := utils.GetNameWithSuffix(prefixNameBase, utils.Suffixes[isIPv6])
@@ -1474,29 +1472,6 @@ func defaultPublicIPPrefix(name string, isIPv6 bool) armnetwork.PublicIPPrefix {
 			PublicIPAddressVersion: to.Ptr(pipAddrVersion),
 		},
 	}
-}
-
-// runCleanupActions runs every action in order, even if some of them panic, and
-// re-raises the first failure (or a panic already in flight, when invoked via
-// defer) after all actions have run, so a later cleanup action never masks an
-// earlier failure.
-func runCleanupActions(actions ...func()) {
-	primary := recover()
-	for _, action := range actions {
-		if p := runAndRecover(action); p != nil && primary == nil {
-			primary = p
-		}
-	}
-	if primary != nil {
-		panic(primary)
-	}
-}
-
-// runAndRecover runs action and returns the value of any panic it raised.
-func runAndRecover(action func()) (recovered any) {
-	defer func() { recovered = recover() }()
-	action()
-	return nil
 }
 
 func createPIP(tc *utils.AzureTestClient, ipNameBase string, isIPv6 bool) (string, func()) {
