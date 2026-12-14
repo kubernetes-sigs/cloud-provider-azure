@@ -49,6 +49,7 @@ import (
 	servicehelpers "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient/mock_interfaceclient"
@@ -494,7 +495,12 @@ func TestReconcileLoadBalancerAddServiceOnInternalSubnet(t *testing.T) {
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc := getInternalTestServiceDualStack("service1", 80)
+	svc := providerServiceFixture("service1", v1.ProtocolTCP, 80).
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithClusterIP("").
+		WithClusterIPs("10.0.0.2", "fd00::1907").
+		WithInternalEnabled().
+		Build()
 	validateTestSubnet(t, az, &svc)
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
@@ -1228,6 +1234,25 @@ func getTestService(identifier string, proto v1.Protocol, annotations map[string
 	return svc
 }
 
+func providerServiceFixture(name string, protocol v1.Protocol, ports ...int32) *fixture.KubernetesServiceFixture {
+	servicePorts := make([]v1.ServicePort, 0, len(ports))
+	for _, port := range ports {
+		servicePorts = append(servicePorts, v1.ServicePort{
+			Name:     fmt.Sprintf("port-tcp-%d", port),
+			Protocol: protocol,
+			Port:     port,
+			NodePort: getBackendPort(port),
+		})
+	}
+	return fixture.NewFixture().Kubernetes().Service().
+		WithName(name).
+		WithNamespace("default").
+		WithUID(types.UID(name)).
+		WithIPFamilies(v1.IPv4Protocol).
+		WithClusterIP("10.0.0.2").
+		WithPorts(servicePorts...)
+}
+
 func getTestServiceCommon(identifier string, proto v1.Protocol, annotations map[string]string, requestedPorts ...int32) v1.Service {
 	ports := []v1.ServicePort{}
 	for _, port := range requestedPorts {
@@ -1276,13 +1301,6 @@ func getTestServiceWithAnnotation(identifier string, annotations map[string]stri
 	for k, v := range annotations {
 		svc.Annotations[k] = v
 	}
-	return svc
-}
-
-func getResourceGroupTestService(identifier, resourceGroup, loadBalancerIP string, requestedPorts ...int32) v1.Service {
-	svc := getTestService(identifier, v1.ProtocolTCP, nil, false, requestedPorts...)
-	setServiceLoadBalancerIP(&svc, loadBalancerIP)
-	svc.Annotations[consts.ServiceAnnotationLoadBalancerResourceGroup] = resourceGroup
 	return svc
 }
 

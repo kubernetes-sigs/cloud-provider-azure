@@ -92,11 +92,6 @@ func (f *KubernetesServiceFixture) WithPorts(ports ...v1.ServicePort) *Kubernete
 	return f
 }
 
-func (f *KubernetesServiceFixture) WithAnnotation(key, value string) *KubernetesServiceFixture {
-	f.svc.Annotations[key] = value
-	return f
-}
-
 func (f *KubernetesServiceFixture) WithInternalEnabled() *KubernetesServiceFixture {
 	f.svc.Annotations[consts.ServiceAnnotationLoadBalancerInternal] = "true"
 	return f
@@ -151,6 +146,12 @@ func (f *KubernetesServiceFixture) WithDisableFloatingIP() *KubernetesServiceFix
 
 func (f *KubernetesServiceFixture) WithDisableLoadBalancerNSGRule() *KubernetesServiceFixture {
 	f.svc.Annotations[consts.ServiceAnnotationDisableLoadBalancerNSGRule] = "true"
+	return f
+}
+
+// WithAnnotation sets annotations for one off test cases
+func (f *KubernetesServiceFixture) WithAnnotation(key, value string) *KubernetesServiceFixture {
+	f.svc.Annotations[key] = value
 	return f
 }
 

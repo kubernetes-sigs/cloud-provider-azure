@@ -49,6 +49,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
@@ -86,6 +87,8 @@ func TestExistsPip(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	azureFx := fixture.NewFixture().Azure()
+
 	testcases := []struct {
 		desc               string
 		service            v1.Service
@@ -94,15 +97,10 @@ func TestExistsPip(t *testing.T) {
 	}{
 		{
 			"IPv4 exists",
-			getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("1.2.3.4"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("1.2.3.4").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil)
 			},
@@ -110,7 +108,7 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv4 not exists",
-			getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				client.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{}, nil).MaxTimes(2)
 			},
@@ -118,23 +116,21 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv4 non-public LoadBalancer IP does not trigger Public IP list",
-			getTestService("service", v1.ProtocolTCP, map[string]string{
-				consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "10.0.0.5",
-			}, false, 80),
+			providerServiceFixture("service", v1.ProtocolTCP, 80).
+				WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.5").
+				Build(),
 			func(_ *mock_publicipaddressclient.MockInterface) {},
 			false,
 		},
 		{
 			"IPv6 exists",
-			getTestService("service", v1.ProtocolTCP, nil, true, 80),
+			providerServiceFixture("service", v1.ProtocolTCP, 80).
+				WithIPFamilies(v1.IPv6Protocol).
+				WithClusterIP("fd00::1907").
+				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil)
 			},
@@ -142,15 +138,13 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv6 not exists - should not have suffix",
-			getTestService("service", v1.ProtocolTCP, nil, true, 80),
+			providerServiceFixture("service", v1.ProtocolTCP, 80).
+				WithIPFamilies(v1.IPv6Protocol).
+				WithClusterIP("fd00::1907").
+				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice-IPv6"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice-IPv6").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil).MaxTimes(2)
 			},
@@ -158,21 +152,15 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"DualStack exists",
-			getTestServiceDualStack("service", v1.ProtocolTCP, nil, 80),
+			providerServiceFixture("service", v1.ProtocolTCP, 80).
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithClusterIP("").
+				WithClusterIPs("10.0.0.2", "fd00::1907").
+				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("1.2.3.4"),
-						},
-					},
-					{
-						Name: ptr.To("testCluster-aservice-IPv6"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("1.2.3.4").Build()),
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice-IPv6").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil)
 			},
@@ -180,15 +168,14 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"DualStack, IPv4 not exists",
-			getTestServiceDualStack("service", v1.ProtocolTCP, nil, 80),
+			providerServiceFixture("service", v1.ProtocolTCP, 80).
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithClusterIP("").
+				WithClusterIPs("10.0.0.2", "fd00::1907").
+				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice-IPv6"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("fe::1"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice-IPv6").WithAddress("fe::1").Build()),
 				}
 				client.EXPECT().List(gomock.Any(), "rg").Return(pips, nil).MaxTimes(2)
 			},
@@ -209,36 +196,16 @@ func TestExistsPip(t *testing.T) {
 
 // TODO: Dualstack
 func TestGetLoadBalancer(t *testing.T) {
-	lb1 := &armnetwork.LoadBalancer{
-		Name:       ptr.To("testCluster"),
-		Properties: &armnetwork.LoadBalancerPropertiesFormat{},
-	}
-	lb2 := &armnetwork.LoadBalancer{
-		Name: ptr.To("testCluster"),
-		Properties: &armnetwork.LoadBalancerPropertiesFormat{
-			FrontendIPConfigurations: []*armnetwork.FrontendIPConfiguration{
-				{
-					Name: ptr.To("aservice"),
-					Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-						PublicIPAddress: &armnetwork.PublicIPAddress{ID: ptr.To("testCluster-aservice")},
-					},
-				},
-			},
-		},
-	}
-	lb3 := &armnetwork.LoadBalancer{
-		Name: ptr.To("testCluster-internal"),
-		Properties: &armnetwork.LoadBalancerPropertiesFormat{
-			FrontendIPConfigurations: []*armnetwork.FrontendIPConfiguration{
-				{
-					Name: ptr.To("aservice"),
-					Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-						PrivateIPAddress: ptr.To("10.0.0.6"),
-					},
-				},
-			},
-		},
-	}
+	azureFx := fixture.NewFixture().Azure()
+
+	lb1 := azureFx.LoadBalancer().WithName("testCluster").Build()
+	lb2 := azureFx.LoadBalancer().WithName("testCluster").
+		WithFrontends(azureFx.FrontendIPConfig("aservice").WithPublicIPID("testCluster-aservice").Build()).
+		Build()
+	lb3 := azureFx.LoadBalancer().WithName("testCluster-internal").
+		WithFrontends(azureFx.FrontendIPConfig("aservice").WithPrivateIP("10.0.0.6").Build()).
+		Build()
+
 	tests := []struct {
 		desc           string
 		service        v1.Service
@@ -249,7 +216,7 @@ func TestGetLoadBalancer(t *testing.T) {
 	}{
 		{
 			desc:           "GetLoadBalancer should return true when only public IP exists",
-			service:        getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:        providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
 			existingLBs:    []*armnetwork.LoadBalancer{lb1},
 			pipExists:      true,
 			expectedGotLB:  true,
@@ -257,7 +224,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:           "GetLoadBalancer should return false when neither public IP nor LB exists",
-			service:        getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:        providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
 			existingLBs:    []*armnetwork.LoadBalancer{lb1},
 			pipExists:      false,
 			expectedGotLB:  false,
@@ -265,7 +232,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when external service finds external LB",
-			service:       getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb2},
 			pipExists:     true,
 			expectedGotLB: true,
@@ -277,7 +244,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when internal service finds internal LB",
-			service:       getInternalTestService("service", 80),
+			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb3},
 			expectedGotLB: true,
 			expectedStatus: &v1.LoadBalancerStatus{
@@ -288,7 +255,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when external service finds previous internal LB",
-			service:       getTestService("service", v1.ProtocolTCP, nil, false, 80),
+			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb3},
 			expectedGotLB: true,
 			expectedStatus: &v1.LoadBalancerStatus{
@@ -299,7 +266,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when external service finds external LB",
-			service:       getInternalTestService("service", 80),
+			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb2},
 			pipExists:     true,
 			expectedGotLB: true,
@@ -320,12 +287,7 @@ func TestGetLoadBalancer(t *testing.T) {
 			mockPIPsClient := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 			if c.pipExists {
 				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{
-					{
-						Name: ptr.To("testCluster-aservice"),
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							IPAddress: ptr.To("1.2.3.4"),
-						},
-					},
+					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("1.2.3.4").Build()),
 				}, nil)
 			} else {
 				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{}, nil).MaxTimes(2)
@@ -343,6 +305,8 @@ func TestGetLoadBalancer(t *testing.T) {
 }
 
 func TestFindRule(t *testing.T) {
+	azureFx := fixture.NewFixture().Azure()
+
 	tests := []struct {
 		msg          string
 		existingRule []*armnetwork.LoadBalancingRule
@@ -356,275 +320,129 @@ func TestFindRule(t *testing.T) {
 		{
 			msg: "rule names don't match should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpProbe1"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendPort: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpProbe1").WithFrontendPort(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpProbe2"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendPort: ptr.To(int32(1)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpProbe2").WithFrontendPort(1).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while protocols don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Protocol: to.Ptr(armnetwork.TransportProtocolTCP),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolTCP).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Protocol: to.Ptr(armnetwork.TransportProtocolUDP),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolUDP).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while EnableTCPResets don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Protocol:       to.Ptr(armnetwork.TransportProtocolTCP),
-						EnableTCPReset: ptr.To(true),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolTCP).WithEnableTCPReset(true).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Protocol:       to.Ptr(armnetwork.TransportProtocolTCP),
-					EnableTCPReset: ptr.To(false),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithProtocol(armnetwork.TransportProtocolTCP).WithEnableTCPReset(false).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while frontend ports don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpProbe"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendPort: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpProbe").WithFrontendPort(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpProbe"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendPort: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpProbe").WithFrontendPort(2).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while backend ports don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpProbe"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						BackendPort: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpProbe").WithBackendPort(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpProbe"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					BackendPort: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpProbe").WithBackendPort(2).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while idletimeout don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						IdleTimeoutInMinutes: ptr.To(int32(1)),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithIdleTimeoutInMinutes(1).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					IdleTimeoutInMinutes: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithIdleTimeoutInMinutes(2).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule names match while idletimeout nil should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name:       ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{},
-				},
+				azureFx.LoadBalancingRule("httpRule").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					IdleTimeoutInMinutes: ptr.To(int32(2)),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithIdleTimeoutInMinutes(2).Build(),
 			expected: true,
 		},
 		{
 			msg: "rule names match while LoadDistribution don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("httpRule"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						LoadDistribution: to.Ptr(armnetwork.LoadDistributionSourceIP),
-					},
-				},
+				azureFx.LoadBalancingRule("httpRule").WithLoadDistribution(armnetwork.LoadDistributionSourceIP).Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("httpRule"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					LoadDistribution: to.Ptr(armnetwork.LoadDistributionDefault),
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("httpRule").WithLoadDistribution(armnetwork.LoadDistributionDefault).Build(),
 			expected: false,
 		},
 		{
 			msg: "rule and probe names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("probe1"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-					},
-				},
+				azureFx.LoadBalancingRule("probe1").WithProbeID("probe").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("probe1"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("probe1").WithProbeID("probe").Build(),
 			expected: true,
 		},
 		{
 			msg: "rule names match while probe don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("probe1"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Probe: nil,
-					},
-				},
+				azureFx.LoadBalancingRule("probe1").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("probe1"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("probe1").WithProbeID("probe").Build(),
 			expected: false,
 		},
 		{
 			msg: "both rule names and LoadBalancingRulePropertiesFormats match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						BackendPort:      ptr.To(int32(2)),
-						FrontendPort:     ptr.To(int32(2)),
-						LoadDistribution: to.Ptr(armnetwork.LoadDistributionSourceIP),
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").
+					WithBackendPort(2).
+					WithFrontendPort(2).
+					WithLoadDistribution(armnetwork.LoadDistributionSourceIP).
+					Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					BackendPort:      ptr.To(int32(2)),
-					FrontendPort:     ptr.To(int32(2)),
-					LoadDistribution: to.Ptr(armnetwork.LoadDistributionSourceIP),
-				},
-			},
+			curRule: azureFx.LoadBalancingRule("matchName").
+				WithBackendPort(2).
+				WithFrontendPort(2).
+				WithLoadDistribution(armnetwork.LoadDistributionSourceIP).
+				Build(),
 			expected: true,
 		},
 		{
 			msg: "rule and FrontendIPConfiguration names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("FrontendIPConfiguration")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("FrontendIPConfiguration").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("frontendipconfiguration")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("frontendipconfiguration").Build(),
 			expected: true,
 		},
 		{
 			msg: "rule names match while FrontendIPConfiguration don't should return false",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("FrontendIPConfiguration")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("FrontendIPConfiguration").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					FrontendIPConfiguration: &armnetwork.SubResource{ID: ptr.To("frontendipconifguration")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithFrontendIPConfigID("frontendipconifguration").Build(),
 			expected: false,
 		},
 		{
 			msg: "rule and BackendAddressPool names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						BackendAddressPool: &armnetwork.SubResource{ID: ptr.To("BackendAddressPool")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithBackendAddressPoolID("BackendAddressPool").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					BackendAddressPool: &armnetwork.SubResource{ID: ptr.To("backendaddresspool")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithBackendAddressPoolID("backendaddresspool").Build(),
 			expected: true,
 		},
 		{
 			msg: "rule and Probe names match should return true",
 			existingRule: []*armnetwork.LoadBalancingRule{
-				{
-					Name: ptr.To("matchName"),
-					Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-						Probe: &armnetwork.SubResource{ID: ptr.To("Probe")},
-					},
-				},
+				azureFx.LoadBalancingRule("matchName").WithProbeID("Probe").Build(),
 			},
-			curRule: &armnetwork.LoadBalancingRule{
-				Name: ptr.To("matchName"),
-				Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
-					Probe: &armnetwork.SubResource{ID: ptr.To("probe")},
-				},
-			},
+			curRule:  azureFx.LoadBalancingRule("matchName").WithProbeID("probe").Build(),
 			expected: true,
 		},
 	}
@@ -638,80 +456,65 @@ func TestFindRule(t *testing.T) {
 }
 
 func TestSubnet(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
 	for i, c := range []struct {
 		desc     string
-		service  *v1.Service
+		service  v1.Service
 		expected *string
 	}{
 		{
 			desc:     "No annotation should return nil",
-			service:  &v1.Service{},
+			service:  k8sFx.Service().Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with subnet but no ILB should return nil",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalSubnet("subnet").
+				Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with subnet but ILB=false should return nil",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-						consts.ServiceAnnotationLoadBalancerInternal:       "false",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalSubnet("subnet").
+				WithAnnotation(consts.ServiceAnnotationLoadBalancerInternal, "false").
+				Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with empty subnet should return nil",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "",
-						consts.ServiceAnnotationLoadBalancerInternal:       "true",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("").
+				Build(),
 			expected: nil,
 		},
 		{
 			desc: "annotation with subnet and ILB should return subnet",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternalSubnet: "subnet",
-						consts.ServiceAnnotationLoadBalancerInternal:       "true",
-					},
-				},
-			},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("subnet").
+				Build(),
 			expected: ptr.To("subnet"),
 		},
 		{
 			desc: "trim surrounding whitespace from the internal subnet",
-			service: &v1.Service{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:       "true",
-				consts.ServiceAnnotationLoadBalancerInternalSubnet: " \tsubnet \n",
-			}}},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet(" \tsubnet \n").
+				Build(),
 			expected: ptr.To("subnet"),
 		},
 		{
 			desc: "return nil for a whitespace-only internal subnet",
-			service: &v1.Service{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
-				consts.ServiceAnnotationLoadBalancerInternal:       "true",
-				consts.ServiceAnnotationLoadBalancerInternalSubnet: " \t\n ",
-			}}},
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet(" \t\n ").
+				Build(),
 		},
 	} {
-		realValue := getInternalSubnet(c.service)
+		realValue := getInternalSubnet(&c.service)
 		assert.Equal(t, c.expected, realValue, fmt.Sprintf("TestCase[%d]: %s", i, c.desc))
 	}
 }
@@ -730,36 +533,43 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 	}{
 		{
 			desc:        "external service then flipped to internal should be created and deleted successfully",
-			service:     getTestService("service1", v1.ProtocolTCP, nil, false, 80),
+			service:     providerServiceFixture("service1", v1.ProtocolTCP, 80).Build(),
 			flipService: true,
 		},
 		{
 			desc:          "internal service then flipped to external should be created and deleted successfully",
-			service:       getInternalTestService("service2", 80),
+			service:       providerServiceFixture("service2", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			isInternalSvc: true,
 			flipService:   true,
 		},
 		{
 			desc:    "external service should be created and deleted successfully",
-			service: getTestService("service3", v1.ProtocolTCP, nil, false, 80),
+			service: providerServiceFixture("service3", v1.ProtocolTCP, 80).Build(),
 		},
 		{
 			desc:          "internal service should be created and deleted successfully",
-			service:       getInternalTestService("service4", 80),
+			service:       providerServiceFixture("service4", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			isInternalSvc: true,
 		},
 		{
-			desc:    "annotated service with same resourceGroup should be created and deleted successfully",
-			service: getResourceGroupTestService("service5", "rg", "", 80),
+			desc: "annotated service with same resourceGroup should be created and deleted successfully",
+			service: providerServiceFixture("service5", v1.ProtocolTCP, 80).
+				WithLoadBalancerResourceGroup("rg").
+				Build(),
 		},
 		{
-			desc:              "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
-			service:           getResourceGroupTestService("service6", "random-rg", "1.2.3.4", 80),
+			desc: "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
+			service: providerServiceFixture("service6", v1.ProtocolTCP, 80).
+				WithLoadBalancerResourceGroup("random-rg").
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
+				Build(),
 			expectCreateError: true,
 		},
 		{
-			desc:              "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
-			service:           getResourceGroupTestService("service7", "random-rg", "", 80),
+			desc: "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
+			service: providerServiceFixture("service7", v1.ProtocolTCP, 80).
+				WithLoadBalancerResourceGroup("random-rg").
+				Build(),
 			expectCreateError: true,
 			wrongRGAtDelete:   true,
 		},
@@ -812,8 +622,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				az.LoadBalancerResourceGroup = "nil"
 			}
 			if c.flipService {
-				flippedService := flipServiceInternalAnnotation(&service)
-				c.service = *flippedService
+				service = *flipServiceInternalAnnotation(&service)
 				c.isInternalSvc = !c.isInternalSvc
 			}
 			expectedLBs = make([]*armnetwork.LoadBalancer, 0)
@@ -4953,6 +4762,7 @@ func TestGetServiceLoadBalancerWithExtendedLocation(t *testing.T) {
 }
 
 func TestIsFrontendIPChanged(t *testing.T) {
+	azureFx := fixture.NewFixture().Azure()
 
 	testCases := []struct {
 		desc                   string
@@ -4969,8 +4779,8 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return true if config.Name has a prefix of lb's name and " +
 				"config.Name != lbFrontendIPConfigName",
-			config:                 &armnetwork.FrontendIPConfiguration{Name: ptr.To("atest1-name")},
-			service:                getInternalTestService("test1", 80),
+			config:                 azureFx.FrontendIPConfig("atest1-name").Build(),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			lbFrontendIPConfigName: "configName",
 			expectedFlag:           true,
 			expectedError:          false,
@@ -4978,8 +4788,8 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return false if config.Name doesn't have a prefix of lb's name " +
 				"and config.Name != lbFrontendIPConfigName",
-			config:                 &armnetwork.FrontendIPConfiguration{Name: ptr.To("btest1-name")},
-			service:                getInternalTestService("test1", 80),
+			config:                 azureFx.FrontendIPConfig("btest1-name").Build(),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			lbFrontendIPConfigName: "configName",
 			expectedFlag:           false,
 			expectedError:          false,
@@ -4987,42 +4797,33 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, no loadBalancerIP is given, " +
 				"subnetName == nil and config.PrivateIPAllocationMethod == network.Static",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodStatic).
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			expectedFlag:           false,
 			expectedError:          false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, no loadBalancerIP is given, " +
 				"subnetName == nil and config.PrivateIPAllocationMethod != network.Static",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodDynamic).
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			expectedFlag:           false,
 			expectedError:          false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return true if the service is internal and " +
 				"config.Subnet.ID != subnet.ID",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					Subnet: &armnetwork.Subnet{ID: ptr.To("testSubnet")},
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithSubnetID("testSubnet").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			annotations:            "testSubnet",
 			existingSubnet:         &armnetwork.Subnet{ID: ptr.To("testSubnet1")},
 			expectedFlag:           true,
@@ -5031,15 +4832,12 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, subnet == nil, " +
 				"loadBalancerIP == config.Properties.PrivateIPAddress and config.PrivateIPAllocationMethod != 'static'",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
-					PrivateIPAddress:          ptr.To("1.1.1.1"),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodDynamic).
+				WithPrivateIP("1.1.1.1").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			loadBalancerIP:         "1.1.1.1",
 			expectedFlag:           false,
 			expectedError:          false,
@@ -5047,15 +4845,12 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, subnet == nil, " +
 				"loadBalancerIP == config.Properties.PrivateIPAddress and config.PrivateIPAllocationMethod == 'static'",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
-					PrivateIPAddress:          ptr.To("1.1.1.1"),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodStatic).
+				WithPrivateIP("1.1.1.1").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			loadBalancerIP:         "1.1.1.1",
 			expectedFlag:           false,
 			expectedError:          false,
@@ -5063,88 +4858,58 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		{
 			desc: "isFrontendIPChanged shall return true if the service is internal, subnet == nil and " +
 				"loadBalancerIP != config.Properties.PrivateIPAddress",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
-					PrivateIPAddress:          ptr.To("1.1.1.2"),
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodStatic).
+				WithPrivateIP("1.1.1.2").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getInternalTestService("test1", 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
 			loadBalancerIP:         "1.1.1.1",
 			expectedFlag:           true,
 			expectedError:          false,
 		},
 		{
-			desc: "isFrontendIPChanged shall return false if config.PublicIPAddress == nil",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name:       ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{},
-			},
+			desc:                   "isFrontendIPChanged shall return false if config.PublicIPAddress == nil",
+			config:                 azureFx.FrontendIPConfig("btest1-name").Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getTestService("test1", v1.ProtocolTCP, nil, false, 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).Build(),
 			loadBalancerIP:         "1.1.1.1",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pipName"),
-					ID:   ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.1.1.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pipName").WithID("pip").WithAddress("1.1.1.1").Build()),
 			},
 			expectedFlag:  false,
 			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if pip.ID == config.PublicIPAddress.ID",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{ID: ptr.To("/subscriptions/subscription" +
-						"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName")},
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPublicIPID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getTestService("test1", v1.ProtocolTCP, nil, false, 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).Build(),
 			loadBalancerIP:         "1.1.1.1",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pipName"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.1.1.1"),
-					},
-					ID: ptr.To("/subscriptions/subscription" +
-						"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName"),
-				},
+				ptr.To(azureFx.PublicIPAddress("pipName").
+					WithID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName").
+					WithAddress("1.1.1.1").
+					Build()),
 			},
 			expectedFlag:  false,
 			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return true if pip.ID != config.PublicIPAddress.ID",
-			config: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("btest1-name"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("/subscriptions/subscription" +
-							"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName1"),
-					},
-				},
-			},
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithPublicIPID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName1").
+				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                getTestService("test1", v1.ProtocolTCP, nil, false, 80),
+			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).Build(),
 			loadBalancerIP:         "1.1.1.1",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pipName"),
-					ID: ptr.To("/subscriptions/subscription" +
-						"/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName2"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.1.1.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pipName").
+					WithID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName2").
+					WithAddress("1.1.1.1").
+					Build()),
 			},
 			expectedFlag:  true,
 			expectedError: false,
@@ -7359,70 +7124,29 @@ func TestGetServiceLoadBalancerStatus(t *testing.T) {
 
 	az := GetTestCloud(ctrl)
 	// service has the same IP family as internalService.
-	service := getTestService("service1", v1.ProtocolTCP, nil, false, 80)
-	internalService := getInternalTestService("service1", 80)
+	service := providerServiceFixture("service1", v1.ProtocolTCP, 80).Build()
+	internalService := providerServiceFixture("service1", v1.ProtocolTCP, 80).WithInternalEnabled().Build()
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(&service)
 
 	setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
 
-	lb1 := getTestLoadBalancer(ptr.To("lb1"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), internalService, "Basic")
-	lb1.Properties.FrontendIPConfigurations = nil
-	lb2 := getTestLoadBalancer(ptr.To("lb2"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), internalService, "Basic")
-	lb2.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: ptr.To("testCluster-aservice1")},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb3 := getTestLoadBalancer(ptr.To("lb3"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("test1"), internalService, "Basic")
-	lb3.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("bservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: ptr.To("testCluster-bservice1")},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb4 := getTestLoadBalancer(ptr.To("lb4"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), service, "Basic")
-	lb4.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: nil},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb5 := getTestLoadBalancer(ptr.To("lb5"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), service, "Basic")
-	lb5.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  nil,
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
-	lb6 := getTestLoadBalancer(ptr.To("lb6"), ptr.To("rg"), ptr.To("testCluster"),
-		ptr.To("aservice1"), service, "Basic")
-	lb6.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{
-		{
-			Name: ptr.To("aservice1"),
-			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-				PublicIPAddress:  &armnetwork.PublicIPAddress{ID: ptr.To("illegal/id/")},
-				PrivateIPAddress: ptr.To("private"),
-			},
-		},
-	}
+	azureFx := fixture.NewFixture().Azure()
+	lb1 := azureFx.LoadBalancer().WithName("lb1").Build()
+	lb2 := azureFx.LoadBalancer().WithName("lb2").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPublicIPID("testCluster-aservice1").WithPrivateIP("private").Build()).
+		Build()
+	lb3 := azureFx.LoadBalancer().WithName("lb3").
+		WithFrontends(azureFx.FrontendIPConfig("bservice1").WithPublicIPID("testCluster-bservice1").WithPrivateIP("private").Build()).
+		Build()
+	lb4 := azureFx.LoadBalancer().WithName("lb4").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPublicIP(&armnetwork.PublicIPAddress{ID: nil}).WithPrivateIP("private").Build()).
+		Build()
+	lb5 := azureFx.LoadBalancer().WithName("lb5").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPrivateIP("private").Build()).
+		Build()
+	lb6 := azureFx.LoadBalancer().WithName("lb6").
+		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPublicIPID("illegal/id/").WithPrivateIP("private").Build()).
+		Build()
 
 	testCases := []struct {
 		desc           string
@@ -14281,91 +14005,48 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
 	testCases := []struct {
 		desc                 string
 		existingPIPs         []*armnetwork.PublicIPAddress
 		fip                  *armnetwork.FrontendIPConfiguration
-		service              *v1.Service
+		service              v1.Service
 		isOwned              bool
 		isPrimary            bool
 		expectedFIPIPVersion armnetwork.IPVersion
 		listError            error
 	}{
 		{
-			desc: "serviceOwnsFrontendIP should detect the primary service",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("uid"),
-				},
-			},
+			desc:      "serviceOwnsFrontendIP should detect the primary service",
+			fip:       azureFx.FrontendIPConfig("auid").Build(),
+			service:   k8sFx.Service().WithUID("uid").Build(),
 			isOwned:   true,
 			isPrimary: true,
 		},
 		{
-			desc: "serviceOwnsFrontendIP should return false if the secondary external service doesn't set it's loadBalancer IP",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-				},
-			},
+			desc:    "serviceOwnsFrontendIP should return false if the secondary external service doesn't set it's loadBalancer IP",
+			fip:     azureFx.FrontendIPConfig("auid").Build(),
+			service: k8sFx.Service().WithUID("secondary").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should report a not found error if there is no public IP " +
 				"found according to the external service's loadBalancer IP but do not return the error",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "1.2.3.4"},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should return correct FIP IP version",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress:              ptr.To("4.3.2.1"),
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1"},
-				},
-			},
+			fip:                  azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service:              k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").Build(),
 			expectedFIPIPVersion: armnetwork.IPVersionIPv4,
 			isOwned:              true,
 		},
@@ -14373,214 +14054,84 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 			desc: "serviceOwnsFrontendIP should return false if there is a mismatch between the PIP's ID and " +
 				"the counterpart on the frontend IP config",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1"},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should return false if there is no public IP address in the frontend IP config",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPPrefix: &armnetwork.SubResource{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-					},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPPrefixID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").Build(),
 		},
 		{
-			desc: "serviceOwnsFrontendIP should not list public IPs for non-public LoadBalancer IP during flipped cleanup",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "10.0.0.5",
-					},
-				},
-			},
+			desc:    "serviceOwnsFrontendIP should not list public IPs for non-public LoadBalancer IP during flipped cleanup",
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.5").Build(),
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary external service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					ID: ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("4.3.2.1"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "fd00::eef0",
-					},
-				},
-			},
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				WithLoadBalancerIP(v1.IPv6Protocol, "fd00::eef0").
+				Build(),
 			isOwned: true,
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary external service dual-stack",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip"),
-					ID:   ptr.To("pip"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
-						IPAddress:              ptr.To("4.3.2.1"),
-					},
-				},
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv6),
-						IPAddress:              ptr.To("2603:1030::eef0"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip").WithID("pip").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("2603:1030::eef0").WithIPVersion(armnetwork.IPVersionIPv6).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-							PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv6),
-						},
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "2603:1030::eef0",
-					},
-				},
-			},
+			fip: azureFx.FrontendIPConfig("auid").
+				WithPublicIP(ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithIPVersion(armnetwork.IPVersionIPv6).Build())).
+				Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				WithLoadBalancerIP(v1.IPv6Protocol, "2603:1030::eef0").
+				Build(),
 			isOwned:   true,
 			isPrimary: false,
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary internal service",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAddress: ptr.To("4.3.2.1"),
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternal:           "true",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-					},
-				},
-			},
+			fip:  azureFx.FrontendIPConfig("auid").WithPrivateIP("4.3.2.1").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				Build(),
 			isOwned: true,
 		},
 		{
 			desc: "serviceOwnsFrontendIP should detect the secondary internal service - dualstack",
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PrivateIPAddress: ptr.To("fd00::eef0"),
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: types.UID("secondary"),
-					Annotations: map[string]string{
-						consts.ServiceAnnotationLoadBalancerInternal:           "true",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "4.3.2.1",
-						consts.ServiceAnnotationLoadBalancerIPDualStack[true]:  "fd00::eef0",
-					},
-				},
-			},
+			fip:  azureFx.FrontendIPConfig("auid").WithPrivateIP("fd00::eef0").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "4.3.2.1").
+				WithLoadBalancerIP(v1.IPv6Protocol, "fd00::eef0").
+				Build(),
 			isOwned: true,
 		},
 		{
 			desc:      "serviceOwnsFrontendIP should return false if failed to find matched pip by name",
-			service:   &v1.Service{},
+			service:   k8sFx.Service().WithPIPName("pip1").Build(),
+			fip:       azureFx.FrontendIPConfig("test").WithPublicIPID("pip1").Build(),
 			listError: &azcore.ResponseError{ErrorCode: "error"},
 		},
 		{
-			desc: "serviceOwnsFrontnedIP should support search pip by name",
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "pip1"},
-				},
-			},
+			desc:    "serviceOwnsFrontnedIP should support search pip by name",
+			service: k8sFx.Service().WithPIPName("pip1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress: ptr.To("1.2.3.4"),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("1.2.3.4").Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("test"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("test").WithPublicIPID("pip1").Build(),
 			isOwned: true,
 		},
 	}
@@ -14589,11 +14140,16 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 		test := test
 		t.Run(test.desc, func(t *testing.T) {
 			cloud := GetTestCloud(ctrl)
-			if test.existingPIPs != nil {
+			if test.existingPIPs != nil || test.listError != nil {
 				mockPIPsClient := cloud.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
-				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, test.listError).MaxTimes(2)
+				listCall := mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, test.listError)
+				if test.listError != nil {
+					listCall.Times(1)
+				} else {
+					listCall.MaxTimes(2)
+				}
 			}
-			isOwned, isPrimary, fipIPVersion := cloud.serviceOwnsFrontendIP(context.TODO(), test.fip, test.service)
+			isOwned, isPrimary, fipIPVersion := cloud.serviceOwnsFrontendIP(context.TODO(), test.fip, &test.service)
 			if test.expectedFIPIPVersion != "" {
 				assert.Equal(t, test.expectedFIPIPVersion, *fipIPVersion)
 			}
@@ -14607,67 +14163,33 @@ func TestFindFrontendIPConfigsOfService(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
 	testCases := []struct {
 		desc         string
 		existingPIPs []*armnetwork.PublicIPAddress
 		fip          *armnetwork.FrontendIPConfiguration
-		service      *v1.Service
+		service      v1.Service
 		isIPv6       bool
 	}{
 		{
 			desc: "config works for ipv6 service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress:              ptr.To("fd00::eef0"),
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv6),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("fd00::eef0").WithIPVersion(armnetwork.IPVersionIPv6).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "pip1"},
-				},
-			},
-			isIPv6: true,
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithPIPName("pip1").Build(),
+			isIPv6:  true,
 		},
 		{
 			desc: "config works for ipv4 service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
-				{
-					Name: ptr.To("pip1"),
-					ID:   ptr.To("pip1"),
-					Properties: &armnetwork.PublicIPAddressPropertiesFormat{
-						IPAddress:              ptr.To("4.3.2.1"),
-						PublicIPAddressVersion: to.Ptr(armnetwork.IPVersionIPv4),
-					},
-				},
+				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
 			},
-			fip: &armnetwork.FrontendIPConfiguration{
-				Name: ptr.To("auid"),
-				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
-					PublicIPAddress: &armnetwork.PublicIPAddress{
-						ID: ptr.To("pip1"),
-					},
-				},
-			},
-			service: &v1.Service{
-				ObjectMeta: metav1.ObjectMeta{
-					UID:         types.UID("secondary"),
-					Annotations: map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "pip1"},
-				},
-			},
+			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").WithPIPName("pip1").Build(),
 		},
 	}
 
@@ -14679,7 +14201,7 @@ func TestFindFrontendIPConfigsOfService(t *testing.T) {
 				mockPIPsClient := cloud.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 				mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, nil).MaxTimes(2)
 			}
-			configs, err := cloud.findFrontendIPConfigsOfService(context.TODO(), []*armnetwork.FrontendIPConfiguration{test.fip}, test.service)
+			configs, err := cloud.findFrontendIPConfigsOfService(context.TODO(), []*armnetwork.FrontendIPConfiguration{test.fip}, &test.service)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
