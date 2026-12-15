@@ -597,20 +597,17 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				validateTestSubnet(t, az, &service)
 			}
 
+			expectedLBs := make([]*armnetwork.LoadBalancer, 0)
+			originalLB := setMockLBs(az, &expectedLBs, "service", 1, i+1, c.isInternalSvc)
+			lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
 			if c.flipService {
-				// Only the original LB exists. Require its deletion before setMockLBs registers a catch-all Delete.
-				originalLB, flippedLB := testClusterName, testClusterName+consts.InternalLoadBalancerNameSuffix
-				if c.isInternalSvc {
-					originalLB, flippedLB = flippedLB, originalLB
+				flippedLB := testClusterName
+				if !c.isInternalSvc {
+					flippedLB += consts.InternalLoadBalancerNameSuffix
 				}
-				lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
 				lbClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, flippedLB, gomock.Any()).
 					Return(nil, &azcore.ResponseError{StatusCode: http.StatusNotFound})
-				lbClient.EXPECT().Delete(gomock.Any(), az.ResourceGroup, originalLB).Return(nil)
 			}
-
-			expectedLBs := make([]*armnetwork.LoadBalancer, 0)
-			setMockLBs(az, &expectedLBs, "service", 1, i+1, c.isInternalSvc)
 
 			mockPLSRepo := privatelinkservice.NewMockRepository(ctrl)
 			mockPLSRepo.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&armnetwork.PrivateLinkService{ID: to.Ptr(consts.PrivateLinkServiceNotExistID)}, nil).AnyTimes()
@@ -632,6 +629,8 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 			// finally, delete it.
 			if c.wrongRGAtDelete {
 				az.LoadBalancerResourceGroup = "nil"
+			} else {
+				lbClient.EXPECT().Delete(gomock.Any(), az.ResourceGroup, originalLB).Return(nil).Times(1)
 			}
 			if c.flipService {
 				service = *flipServiceInternalAnnotation(&service)
@@ -14031,6 +14030,11 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 		listError            error
 	}{
 		{
+			desc:    "serviceOwnsFrontendIP should return false for a nil frontend",
+			fip:     nil,
+			service: k8sFx.Service().Build(),
+		},
+		{
 			desc:      "serviceOwnsFrontendIP should detect the primary service",
 			fip:       azureFx.FrontendIPConfig("auid").Build(),
 			service:   k8sFx.Service().WithUID("uid").Build(),
@@ -14132,13 +14136,13 @@ func TestServiceOwnsFrontendIP(t *testing.T) {
 		},
 		{
 			desc:      "serviceOwnsFrontendIP should return false if failed to find matched pip by name",
-			service:   k8sFx.Service().WithPIPName("pip1").Build(),
+			service:   k8sFx.Service().WithPIPName(v1.IPv4Protocol, "pip1").Build(),
 			fip:       azureFx.FrontendIPConfig("test").WithPublicIPID("pip1").Build(),
 			listError: &azcore.ResponseError{ErrorCode: "error"},
 		},
 		{
 			desc:    "serviceOwnsFrontnedIP should support search pip by name",
-			service: k8sFx.Service().WithPIPName("pip1").Build(),
+			service: k8sFx.Service().WithPIPName(v1.IPv4Protocol, "pip1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
 				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("1.2.3.4").Build()),
 			},
@@ -14179,34 +14183,66 @@ func TestFindFrontendIPConfigsOfService(t *testing.T) {
 	k8sFx := fx.Kubernetes()
 
 	testCases := []struct {
-		desc         string
-		existingPIPs []*armnetwork.PublicIPAddress
-		fip          *armnetwork.FrontendIPConfiguration
-		service      v1.Service
-		isIPv6       bool
+		desc               string
+		existingPIPs       []*armnetwork.PublicIPAddress
+		fip                *armnetwork.FrontendIPConfiguration
+		service            v1.Service
+		isIPv6             bool
+		wantPIPAnnotations map[string]string
 	}{
 		{
 			desc: "config works for ipv6 service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
 				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("fd00::eef0").WithIPVersion(armnetwork.IPVersionIPv6).Build()),
 			},
-			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
-			service: k8sFx.Service().WithUID("secondary").WithPIPName("pip1").Build(),
-			isIPv6:  true,
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithIPFamilies(v1.IPv6Protocol).
+				WithPIPName(v1.IPv6Protocol, "pip1").
+				Build(),
+			isIPv6: true,
 		},
 		{
 			desc: "config works for ipv4 service",
 			existingPIPs: []*armnetwork.PublicIPAddress{
 				ptr.To(azureFx.PublicIPAddress("pip1").WithID("pip1").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
 			},
-			fip:     azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
-			service: k8sFx.Service().WithUID("secondary").WithPIPName("pip1").Build(),
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip1").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				Build(),
+		},
+		{
+			desc: "secondary dual-stack Service uses the matched IPv6 PIP even without an IPv6 frontend suffix",
+			existingPIPs: []*armnetwork.PublicIPAddress{
+				ptr.To(azureFx.PublicIPAddress("pip-v4").WithID("pip-id-v4").WithAddress("4.3.2.1").WithIPVersion(armnetwork.IPVersionIPv4).Build()),
+				ptr.To(azureFx.PublicIPAddress("shared-pip").
+					WithID("pip-id").
+					WithAddress("fd00::eef0").
+					WithIPVersion(armnetwork.IPVersionIPv6).
+					Build()),
+			},
+			fip: azureFx.FrontendIPConfig("auid").WithPublicIPID("pip-id").Build(),
+			service: k8sFx.Service().WithUID("secondary").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				WithPIPName(v1.IPv6Protocol, "shared-pip").
+				WithPIPName(v1.IPv4Protocol, "pip-v4").
+				Build(),
+			isIPv6: true,
+			wantPIPAnnotations: map[string]string{
+				consts.ServiceAnnotationPIPNameDualStack[false]: "pip-v4",
+				consts.ServiceAnnotationPIPNameDualStack[true]:  "shared-pip",
+			},
 		},
 	}
 
 	for _, test := range testCases {
 		test := test
 		t.Run(test.desc, func(t *testing.T) {
+			for key, want := range test.wantPIPAnnotations {
+				assert.Equal(t, want, test.service.Annotations[key], "unexpected value for annotation %s", key)
+			}
 			cloud := GetTestCloud(ctrl)
 			if test.existingPIPs != nil {
 				mockPIPsClient := cloud.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)

@@ -119,8 +119,15 @@ func (f *KubernetesServiceFixture) WithLoadBalancerIP(family v1.IPFamily, ip str
 	return f
 }
 
-func (f *KubernetesServiceFixture) WithPIPName(name string) *KubernetesServiceFixture {
-	f.svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = name
+func (f *KubernetesServiceFixture) WithPIPName(family v1.IPFamily, name string) *KubernetesServiceFixture {
+	switch family {
+	case v1.IPv4Protocol:
+		f.svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = name
+	case v1.IPv6Protocol:
+		f.svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[true]] = name
+	default:
+		panic("unsupported IP family: " + string(family))
+	}
 	return f
 }
 
