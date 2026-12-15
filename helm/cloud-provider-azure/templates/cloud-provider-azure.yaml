@@ -17,21 +17,21 @@
 {{- else if eq .Capabilities.KubeVersion.Minor "29" -}}
   {{- $_ := set . "cloudProviderAzureVersion" "v1.29.15" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "30" -}}
-  {{- $_ := set . "cloudProviderAzureVersion" "v1.30.15" }}
+  {{- $_ := set . "cloudProviderAzureVersion" "v1.30.18" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "31" -}}
-  {{- $_ := set . "cloudProviderAzureVersion" "v1.31.12" }}
+  {{- $_ := set . "cloudProviderAzureVersion" "v1.31.20" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "32" -}}
   {{- $_ := set . "cloudProviderAzureVersion" "v1.32.26" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "33" -}}
   {{- $_ := set . "cloudProviderAzureVersion" "v1.33.22" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "34" -}}
-  {{- $_ := set . "cloudProviderAzureVersion" "v1.34.19" }}
+  {{- $_ := set . "cloudProviderAzureVersion" "v1.34.20" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "35" -}}
-  {{- $_ := set . "cloudProviderAzureVersion" "v1.35.14" }}
+  {{- $_ := set . "cloudProviderAzureVersion" "v1.35.15" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "36" -}}
-  {{- $_ := set . "cloudProviderAzureVersion" "v1.36.11" }}
+  {{- $_ := set . "cloudProviderAzureVersion" "v1.36.12" }}
 {{- else if eq .Capabilities.KubeVersion.Minor "37" -}}
-  {{- $_ := set . "cloudProviderAzureVersion" "v1.37.5" }}
+  {{- $_ := set . "cloudProviderAzureVersion" "v1.37.6" }}
 {{- end -}}
 {{- if ge .Capabilities.KubeVersion.Minor "32" -}}
   {{- if eq .Values.cloudNodeManager.imageRepository "mcr.microsoft.com/oss/kubernetes" -}}
