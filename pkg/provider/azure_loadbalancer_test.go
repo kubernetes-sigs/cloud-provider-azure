@@ -11557,7 +11557,7 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 		status                    *v1.LoadBalancerStatus
 		getZoneError              error
 		regionZonesMap            map[string][]string
-		expectedZones             []*string
+		expectedIPv4Zones         []*string
 		expectedDirty             bool
 		expectedIPv4              *string
 		expectedIPv6              *string
@@ -11631,8 +11631,8 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 					Zones: to.SliceOfPtrs("1"),
 				},
 			},
-			expectedZones: to.SliceOfPtrs("1"),
-			expectedDirty: true,
+			expectedIPv4Zones: to.SliceOfPtrs("1"),
+			expectedDirty:     true,
 		},
 		{
 			description: "reconcileFrontendIPConfigs should reuse the existing private IP for internal services when subnet does not change",
@@ -11706,9 +11706,10 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 			assert.Equal(t, tc.expectedDirty, dirty)
 
 			for _, fip := range lb.Properties.FrontendIPConfigurations {
-				if strings.EqualFold(ptr.Deref(fip.Name, ""), lbFrontendIPConfigNames[false]) ||
-					strings.EqualFold(ptr.Deref(fip.Name, ""), lbFrontendIPConfigNames[true]) {
-					assert.Equal(t, tc.expectedZones, fip.Zones)
+				if strings.EqualFold(ptr.Deref(fip.Name, ""), lbFrontendIPConfigNames[false]) {
+					assert.Equal(t, tc.expectedIPv4Zones, fip.Zones)
+				} else if strings.EqualFold(ptr.Deref(fip.Name, ""), lbFrontendIPConfigNames[true]) {
+					assert.Nil(t, fip.Zones)
 				}
 			}
 
@@ -11728,6 +11729,65 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 			}
 			checkExpectedIP(false, tc.expectedIPv4)
 			checkExpectedIP(true, tc.expectedIPv6)
+		})
+	}
+}
+
+func TestInternalFrontendZoneReplacementByFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		existing    []bool // true for IPv6
+		requestedV4 string
+		wantV6Zones []*string
+	}{
+		{"replace IPv6, IPv4 first", []bool{false, true}, "10.0.0.7", to.SliceOfPtrs("2")},
+		{"replace IPv6, IPv6 first", []bool{true, false}, "10.0.0.7", to.SliceOfPtrs("2")},
+		{"replace IPv4 and add IPv6", []bool{false}, "10.0.0.8", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := GetTestCloud(gomock.NewController(t))
+			service := getInternalTestServiceDualStack("test", 80)
+			setServiceLoadBalancerIP(&service, tc.requestedV4)
+			setServiceLoadBalancerIP(&service, "2001:db8::8")
+			names := cloud.getFrontendIPConfigNames(&service)
+			net := &armnetwork.Subnet{ID: ptr.To("subnet0")}
+			cloud.subnetRepo.(*subnet.MockRepository).EXPECT().Get(gomock.Any(), "rg", "vnet", "subnet").Return(net, nil)
+			lb := getTestLoadBalancer(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("testCluster"), service, "standard")
+			var frontends []*armnetwork.FrontendIPConfiguration
+			for _, isIPv6 := range tc.existing {
+				ip, z := "10.0.0.7", "1"
+				if isIPv6 {
+					ip, z = "2001:db8::7", "2"
+				}
+				frontends = append(frontends, &armnetwork.FrontendIPConfiguration{
+					Name: ptr.To(names[isIPv6]), Zones: to.SliceOfPtrs(z),
+					Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{PrivateIPAddress: ptr.To(ip), Subnet: net},
+				})
+			}
+			lb.Properties.FrontendIPConfigurations = frontends
+
+			_, _, dirty, err := cloud.reconcileFrontendIPConfigs(context.Background(), "testCluster", &service, lb, nil, true, names)
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.True(t, dirty)
+			got := map[string]*armnetwork.FrontendIPConfiguration{}
+			for _, fip := range lb.Properties.FrontendIPConfigurations {
+				got[*fip.Name] = fip
+			}
+			if v4 := got[names[false]]; assert.NotNil(t, v4) {
+				assert.Equal(t, to.SliceOfPtrs("1"), v4.Zones)
+				assert.Equal(t, ptr.To(tc.requestedV4), v4.Properties.PrivateIPAddress)
+			}
+			if v6 := got[names[true]]; assert.NotNil(t, v6) {
+				assert.Equal(t, tc.wantV6Zones, v6.Zones)
+				assert.Equal(t, &armnetwork.FrontendIPConfigurationPropertiesFormat{
+					PrivateIPAddress:          ptr.To("2001:db8::8"),
+					PrivateIPAddressVersion:   ptr.To(armnetwork.IPVersionIPv6),
+					PrivateIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
+					Subnet:                    net,
+				}, v6.Properties)
+			}
 		})
 	}
 }

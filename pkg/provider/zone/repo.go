@@ -40,6 +40,11 @@ func NewRepo(client providerclient.Interface) (Repository, error) {
 	return &repo{client: client}, nil
 }
 
+// NormalizeRegion returns the cache key for an Azure location or display name.
+func NormalizeRegion(location string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(location), " ", ""))
+}
+
 func (r *repo) ListZones(ctx context.Context) (map[string][]string, error) {
 	provider, err := r.client.GetProvider(ctx, consts.NetworkProviderNamespace)
 	if err != nil {
@@ -56,7 +61,7 @@ func (r *repo) ListZones(ctx context.Context) (map[string][]string, error) {
 			if mapping == nil || mapping.Location == nil {
 				continue
 			}
-			region := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(*mapping.Location), " ", ""))
+			region := NormalizeRegion(*mapping.Location)
 			if region == "" {
 				continue
 			}

@@ -31,6 +31,7 @@ import (
 	azcache "sigs.k8s.io/cloud-provider-azure/pkg/cache"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	"sigs.k8s.io/cloud-provider-azure/pkg/log"
+	"sigs.k8s.io/cloud-provider-azure/pkg/provider/zone"
 )
 
 var _ cloudprovider.Zones = (*Cloud)(nil)
@@ -70,6 +71,7 @@ func (az *Cloud) updateRegionZonesMap(zones map[string][]string) {
 		az.regionZonesMap = make(map[string][]string)
 	}
 
+	// Each successful response is a full snapshot; do not retain regions ARM removed.
 	clear(az.regionZonesMap)
 	for region, z := range zones {
 		az.regionZonesMap[region] = z
@@ -85,6 +87,7 @@ func (az *Cloud) getRegionZonesBackoff(ctx context.Context, region string) ([]*s
 		return nil, nil
 	}
 
+	region = zone.NormalizeRegion(region)
 	az.refreshZonesLock.RLock()
 	if az.regionZonesMap != nil {
 		zones := to.SliceOfPtrs(az.regionZonesMap[region]...)

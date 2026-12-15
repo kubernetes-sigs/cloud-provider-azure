@@ -11,12 +11,13 @@ implementing the cloud provider interface. It produces three binaries:
 
 New Standard public IPs use the network subscription's
 `Microsoft.Network/publicIPAddresses` zone mappings, not VM zone capabilities.
-The zone repository normalizes region names and the provider caches complete
-snapshots, including successful empty results, with periodic refresh.
+Discovery and cache lookups normalize region names the same way. Each successful
+refresh replaces the complete snapshot, even when the new result is empty.
 
 New internal load-balancer frontends omit explicit zones and leave zone placement
-and redundancy to Azure. Reconciliation preserves existing frontend zone
-assignments. Internal frontends do not perform zone discovery.
+and redundancy to Azure. Replacing an internal frontend preserves that IP
+family's existing zones; adding a second family does not copy the first
+family's zones. Internal frontends do not perform zone discovery.
 
 ## Layout
 

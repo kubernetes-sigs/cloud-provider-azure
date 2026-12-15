@@ -3084,10 +3084,9 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 		}
 	} else {
 		var (
-			previousZone []*string
-			isFipChanged bool
-			subnet       *armnetwork.Subnet
-			existsSubnet bool
+			previousZones = make(map[bool][]*string)
+			subnet        *armnetwork.Subnet
+			existsSubnet  bool
 		)
 
 		if isInternal {
@@ -3129,7 +3128,7 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 				}
 			}
 
-			isFipChanged, err = az.isFrontendIPChanged(ctx, clusterName, config, service, lbFrontendIPConfigNames[isIPv6], subnet)
+			isFipChanged, err := az.isFrontendIPChanged(ctx, clusterName, config, service, lbFrontendIPConfigNames[isIPv6], subnet)
 			if err != nil {
 				return nil, toDeleteConfigs, false, err
 			}
@@ -3138,7 +3137,9 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 				toDeleteConfigs = append(toDeleteConfigs, newConfigs[i])
 				newConfigs = append(newConfigs[:i], newConfigs[i+1:]...)
 				dirtyConfigs = true
-				previousZone = config.Zones
+				if isInternal {
+					previousZones[isIPv6] = config.Zones
+				}
 			}
 		}
 
@@ -3210,6 +3211,7 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 			}
 
 			if isInternal {
+				previousZone, isFipChanged := previousZones[isIPv6]
 				if err := az.getFrontendZones(ctx, newConfig, previousZone, isFipChanged, serviceName, lbFrontendIPConfigNames[isIPv6]); err != nil {
 					logger.Error(err, "failed to getFrontendZones", "service", serviceName, "wantLb", wantLb)
 					return err

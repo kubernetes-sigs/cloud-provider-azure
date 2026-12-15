@@ -319,6 +319,17 @@ func TestGetRegionZonesBackoff(t *testing.T) {
 	}
 }
 
+func TestGetRegionZonesBackoffNormalizesRegion(t *testing.T) {
+	m := zone.NewMockRepository(gomock.NewController(t))
+	az := &Cloud{zoneRepo: m}
+	m.EXPECT().ListZones(gomock.Any()).Return(map[string][]string{"eastus2": {"1", "2"}}, nil)
+	for _, region := range []string{"EastUS2", "East US 2"} {
+		zones, err := az.getRegionZonesBackoff(context.Background(), region)
+		assert.NoError(t, err)
+		assert.Equal(t, to.SliceOfPtrs("1", "2"), zones)
+	}
+}
+
 func TestGetRegionZonesBackoffCachesEmptyResult(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
