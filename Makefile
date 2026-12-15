@@ -486,7 +486,7 @@ delete-workload-cluster: ## Delete a CAPZ workload cluster.
 ##@ Tools
 
 LINTER = $(shell pwd)/bin/golangci-lint
-LINTER_VERSION = v2.13.2
+LINTER_VERSION = v2.16.0
 .PHONY: golangci-lint
 golangci-lint:  ## Download golangci-lint locally if necessary.
 	@echo "Installing golangci-lint"
