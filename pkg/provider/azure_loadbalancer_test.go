@@ -597,6 +597,18 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				validateTestSubnet(t, az, &service)
 			}
 
+			if c.flipService {
+				// Only the original LB exists. Require its deletion before setMockLBs registers a catch-all Delete.
+				originalLB, flippedLB := testClusterName, testClusterName+consts.InternalLoadBalancerNameSuffix
+				if c.isInternalSvc {
+					originalLB, flippedLB = flippedLB, originalLB
+				}
+				lbClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+				lbClient.EXPECT().Get(gomock.Any(), az.ResourceGroup, flippedLB, gomock.Any()).
+					Return(nil, &azcore.ResponseError{StatusCode: http.StatusNotFound})
+				lbClient.EXPECT().Delete(gomock.Any(), az.ResourceGroup, originalLB).Return(nil)
+			}
+
 			expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 			setMockLBs(az, &expectedLBs, "service", 1, i+1, c.isInternalSvc)
 
@@ -623,7 +635,6 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 			}
 			if c.flipService {
 				service = *flipServiceInternalAnnotation(&service)
-				c.isInternalSvc = !c.isInternalSvc
 			}
 			expectedLBs = make([]*armnetwork.LoadBalancer, 0)
 			setMockLBs(az, &expectedLBs, "service", 1, i+1, c.isInternalSvc)
