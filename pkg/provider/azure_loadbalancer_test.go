@@ -4819,7 +4819,6 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		config                 *armnetwork.FrontendIPConfiguration
 		service                v1.Service
 		lbFrontendIPConfigName string
-		annotations            string
 		existingSubnet         *armnetwork.Subnet
 		existingPIPs           []*armnetwork.PublicIPAddress
 		expectedFlag           bool
@@ -4869,14 +4868,28 @@ func TestIsFrontendIPChanged(t *testing.T) {
 			desc: "isFrontendIPChanged shall return true if the service is internal and " +
 				"config.Subnet.ID != subnet.ID",
 			config: azureFx.FrontendIPConfig("btest1-name").
-				WithSubnetID("testSubnet").
+				WithSubnetID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/otherSubnet").
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                k8sFx.Service().WithInternalEnabled().Build(),
-			annotations:            "testSubnet",
-			existingSubnet:         &armnetwork.Subnet{ID: ptr.To("testSubnet1")},
-			expectedFlag:           true,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("testSubnet").
+				Build(),
+			existingSubnet: &armnetwork.Subnet{ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/testSubnet")},
+			expectedFlag:   true,
+		},
+		{
+			desc: "isFrontendIPChanged shall return false if the internal subnet IDs match",
+			config: azureFx.FrontendIPConfig("btest1-name").
+				WithSubnetID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/testSubnet").
+				Build(),
+			lbFrontendIPConfigName: "btest1-name",
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithInternalSubnet("testSubnet").
+				Build(),
+			existingSubnet: &armnetwork.Subnet{ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/testSubnet")},
+			expectedFlag:   false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, subnet == nil, " +
@@ -4974,10 +4987,6 @@ func TestIsFrontendIPChanged(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			az := GetTestCloud(ctrl)
-			mockSubnetsClient := az.subnetRepo.(*subnet.MockRepository)
-			mockSubnetsClient.EXPECT().Get(gomock.Any(), "rg", "vnet", "testSubnet").Return(test.existingSubnet, nil).AnyTimes()
-			mockSubnetsClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "vnet", "testSubnet", test.existingSubnet).Return(nil).AnyTimes()
-
 			mockPIPsClient := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
 			mockPIPsClient.EXPECT().CreateOrUpdate(gomock.Any(), "rg", gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 			for _, existingPIP := range test.existingPIPs {
@@ -4987,10 +4996,8 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				}
 			}
 			mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, nil).MaxTimes(2)
-			test.service.Annotations[consts.ServiceAnnotationLoadBalancerInternalSubnet] = test.annotations
-			var subnet armnetwork.Subnet
 			flag, rerr := az.isFrontendIPChanged(context.TODO(), "testCluster", test.config,
-				&test.service, test.lbFrontendIPConfigName, &subnet)
+				&test.service, test.lbFrontendIPConfigName, test.existingSubnet)
 			if rerr != nil {
 				fmt.Println(rerr.Error())
 			}
