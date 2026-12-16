@@ -51,8 +51,10 @@ type VMSSEntry struct {
 type NonVmssUniformNodesEntry struct {
 	VMSSFlexVMNodeNames   *utilsets.IgnoreCaseSet
 	VMSSFlexVMProviderIDs *utilsets.IgnoreCaseSet
+	VMSSFlexVMNICIDs      *utilsets.IgnoreCaseSet
 	AvSetVMNodeNames      *utilsets.IgnoreCaseSet
 	AvSetVMProviderIDs    *utilsets.IgnoreCaseSet
+	AvSetVMNICIDs         *utilsets.IgnoreCaseSet
 	ClusterNodeNames      *utilsets.IgnoreCaseSet
 }
 
@@ -339,8 +341,10 @@ func (ss *ScaleSet) newNonVmssUniformNodesCache() (azcache.Resource, error) {
 		logger := log.FromContextOrBackground(ctx).WithName("newNonVmssUniformNodesCache")
 		vmssFlexVMNodeNames := utilsets.NewString()
 		vmssFlexVMProviderIDs := utilsets.NewString()
+		vmssFlexVMNICIDs := utilsets.NewString()
 		avSetVMNodeNames := utilsets.NewString()
 		avSetVMProviderIDs := utilsets.NewString()
+		avSetVMNICIDs := utilsets.NewString()
 		resourceGroups, err := ss.GetResourceGroups()
 		if err != nil {
 			return nil, err
@@ -353,6 +357,9 @@ func (ss *ScaleSet) newNonVmssUniformNodesCache() (azcache.Resource, error) {
 				return nil, fmt.Errorf("getter function of nonVmssUniformNodesCache: failed to list vms in the resource group %s: %w", resourceGroup, err)
 			}
 			for _, vm := range vms {
+				if vm == nil || vm.Properties == nil {
+					continue
+				}
 				if vm.Properties.OSProfile != nil && vm.Properties.OSProfile.ComputerName != nil {
 					if vm.Properties.VirtualMachineScaleSet != nil {
 						vmssFlexVMNodeNames.Insert(strings.ToLower(ptr.Deref(vm.Properties.OSProfile.ComputerName, "")))
@@ -363,6 +370,18 @@ func (ss *ScaleSet) newNonVmssUniformNodesCache() (azcache.Resource, error) {
 						avSetVMNodeNames.Insert(strings.ToLower(ptr.Deref(vm.Properties.OSProfile.ComputerName, "")))
 						if vm.ID != nil {
 							avSetVMProviderIDs.Insert(ss.ProviderName() + "://" + ptr.Deref(vm.ID, ""))
+						}
+					}
+				}
+				if vm.Properties.NetworkProfile != nil {
+					for _, nic := range vm.Properties.NetworkProfile.NetworkInterfaces {
+						if nic == nil || nic.ID == nil || *nic.ID == "" {
+							continue
+						}
+						if vm.Properties.VirtualMachineScaleSet != nil {
+							vmssFlexVMNICIDs.Insert(*nic.ID)
+						} else {
+							avSetVMNICIDs.Insert(*nic.ID)
 						}
 					}
 				}
@@ -378,8 +397,10 @@ func (ss *ScaleSet) newNonVmssUniformNodesCache() (azcache.Resource, error) {
 		localCache := NonVmssUniformNodesEntry{
 			VMSSFlexVMNodeNames:   vmssFlexVMNodeNames,
 			VMSSFlexVMProviderIDs: vmssFlexVMProviderIDs,
+			VMSSFlexVMNICIDs:      vmssFlexVMNICIDs,
 			AvSetVMNodeNames:      avSetVMNodeNames,
 			AvSetVMProviderIDs:    avSetVMProviderIDs,
+			AvSetVMNICIDs:         avSetVMNICIDs,
 			ClusterNodeNames:      nodeNames,
 		}
 
@@ -482,12 +503,29 @@ func (ss *ScaleSet) getVMManagementTypeByProviderID(ctx context.Context, provide
 
 }
 
+// matchVMManagementTypeByNIC checks cached NIC ID sets first, then falls back to the legacy -nic VM name match.
+func matchVMManagementTypeByNIC(entry NonVmssUniformNodesEntry, nicID, vmName string) (VMManagementType, bool) {
+	if nicID != "" {
+		if entry.AvSetVMNICIDs.Has(nicID) {
+			return ManagedByAvSet, true
+		}
+		if entry.VMSSFlexVMNICIDs.Has(nicID) {
+			return ManagedByVmssFlex, true
+		}
+	}
+	if entry.AvSetVMNodeNames.Has(vmName) {
+		return ManagedByAvSet, true
+	}
+	return ManagedByUnknownVMSet, false
+}
+
 // getVMManagementTypeByIPConfigurationID determines the VM type by the following steps:
 //  1. If the ipConfigurationID is in the format of vmssIPConfigurationRE, returns vmss uniform.
-//  2. If the name of the VM can be obtained by trimming the `-nic` suffix from the nic name, and the VM name is in the
-//     VMAS cache, returns availability set.
-//  3. If the VM name obtained from step 2 is not in the VMAS cache, try to get the VM name from NIC.VirtualMachine.ID.
-//  4. If the VM name obtained from step 3 is in the VMAS cache, returns availability set. Or, returns vmss flex.
+//  2. If the parent NIC ID is in AvSetVMNICIDs or VMSSFlexVMNICIDs, returns availability set or vmss flex.
+//  3. Legacy fallback: if trimming `-nic` from the NIC name matches AvSetVMNodeNames, returns availability set.
+//  4. On a miss (when caching is enabled), force-refreshes nonVmssUniformNodesCache once and repeats steps 2-3.
+//  5. If still not found, fetches the VM name from NIC.VirtualMachine.ID: if it is in AvSetVMNodeNames,
+//     returns availability set; otherwise returns vmss flex.
 func (ss *ScaleSet) getVMManagementTypeByIPConfigurationID(ctx context.Context, ipConfigurationID string, crt azcache.AzureCacheReadType) (VMManagementType, error) {
 	if ss.DisableAvailabilitySetNodes && !ss.EnableVmssFlexNodes {
 		// Check if the IP configuration actually belongs to a VMSS instance.
@@ -515,31 +553,34 @@ func (ss *ScaleSet) getVMManagementTypeByIPConfigurationID(ctx context.Context, 
 		return ManagedByUnknownVMSet, fmt.Errorf("can not extract nic name from ipConfigurationID (%s)", ipConfigurationID)
 	}
 
+	nicID := getNICIDFromIPConfigurationID(ipConfigurationID)
 	vmName := strings.Replace(nicName, "-nic", "", 1)
 
-	cachedAvSetVMs := cached.(NonVmssUniformNodesEntry).AvSetVMNodeNames
-	if cachedAvSetVMs.Has(vmName) {
-		return ManagedByAvSet, nil
+	entry := cached.(NonVmssUniformNodesEntry)
+	if vmManagementType, ok := matchVMManagementTypeByNIC(entry, nicID, vmName); ok {
+		return vmManagementType, nil
 	}
 
 	// If the node is not in the cache, assume the node has joined after the last cache refresh and attempt to refresh the cache
-	cached, err = ss.nonVmssUniformNodesCache.Get(ctx, consts.NonVmssUniformNodesKey, azcache.CacheReadTypeForceRefresh)
-	if err != nil {
-		return ManagedByUnknownVMSet, err
+	if !ss.DisableAPICallCache {
+		cached, err = ss.nonVmssUniformNodesCache.Get(ctx, consts.NonVmssUniformNodesKey, azcache.CacheReadTypeForceRefresh)
+		if err != nil {
+			return ManagedByUnknownVMSet, err
+		}
+
+		entry = cached.(NonVmssUniformNodesEntry)
+		if vmManagementType, ok := matchVMManagementTypeByNIC(entry, nicID, vmName); ok {
+			return vmManagementType, nil
+		}
 	}
 
-	cachedAvSetVMs = cached.(NonVmssUniformNodesEntry).AvSetVMNodeNames
-	if cachedAvSetVMs.Has(vmName) {
-		return ManagedByAvSet, nil
-	}
-
-	// Get the vmName by nic.VirtualMachine.ID if the vmName is not in the format
-	// of `vmName-nic`. This introduces an extra ARM call.
+	// Get the vmName by nic.VirtualMachine.ID if the NIC was not found in the cache.
+	// This introduces an extra ARM call.
 	vmName, err = ss.GetVMNameByIPConfigurationName(ctx, nicResourceGroup, nicName)
 	if err != nil {
 		return ManagedByUnknownVMSet, fmt.Errorf("failed to get vm name by ip config ID %s: %w", ipConfigurationID, err)
 	}
-	if cachedAvSetVMs.Has(vmName) {
+	if entry.AvSetVMNodeNames.Has(vmName) {
 		return ManagedByAvSet, nil
 	}
 
