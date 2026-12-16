@@ -494,11 +494,17 @@ func TestReconcileLoadBalancerAddServiceOnInternalSubnet(t *testing.T) {
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc := providerServiceFixture("service1", v1.ProtocolTCP, 80).
+	k8sFx := fixture.NewFixture().Kubernetes()
+	svc := k8sFx.Service().
+		WithUID("service1").
 		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
-		WithClusterIP("").
-		WithClusterIPs("10.0.0.2", "fd00::1907").
 		WithInternalEnabled().
+		WithPorts(v1.ServicePort{
+			Name:     "port-tcp-80",
+			Protocol: v1.ProtocolTCP,
+			Port:     80,
+			NodePort: getBackendPort(80),
+		}).
 		Build()
 	validateTestSubnet(t, az, &svc)
 
@@ -1231,25 +1237,6 @@ func getTestService(identifier string, proto v1.Protocol, annotations map[string
 	}
 
 	return svc
-}
-
-func providerServiceFixture(name string, protocol v1.Protocol, ports ...int32) *fixture.KubernetesServiceFixture {
-	servicePorts := make([]v1.ServicePort, 0, len(ports))
-	for _, port := range ports {
-		servicePorts = append(servicePorts, v1.ServicePort{
-			Name:     fmt.Sprintf("port-tcp-%d", port),
-			Protocol: protocol,
-			Port:     port,
-			NodePort: getBackendPort(port),
-		})
-	}
-	return fixture.NewFixture().Kubernetes().Service().
-		WithName(name).
-		WithNamespace("default").
-		WithUID(types.UID(name)).
-		WithIPFamilies(v1.IPv4Protocol).
-		WithClusterIP("10.0.0.2").
-		WithPorts(servicePorts...)
 }
 
 func getTestServiceCommon(identifier string, proto v1.Protocol, annotations map[string]string, requestedPorts ...int32) v1.Service {

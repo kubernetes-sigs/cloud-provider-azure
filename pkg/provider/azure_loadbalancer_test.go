@@ -87,7 +87,9 @@ func TestExistsPip(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	azureFx := fixture.NewFixture().Azure()
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
 
 	testcases := []struct {
 		desc               string
@@ -97,7 +99,7 @@ func TestExistsPip(t *testing.T) {
 	}{
 		{
 			"IPv4 exists",
-			providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv4Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
 					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("1.2.3.4").Build()),
@@ -108,7 +110,7 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv4 not exists",
-			providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv4Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				client.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{}, nil).MaxTimes(2)
 			},
@@ -116,7 +118,8 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv4 non-public LoadBalancer IP does not trigger Public IP list",
-			providerServiceFixture("service", v1.ProtocolTCP, 80).
+			k8sFx.Service().
+				WithIPFamilies(v1.IPv4Protocol).
 				WithLoadBalancerIP(v1.IPv4Protocol, "10.0.0.5").
 				Build(),
 			func(_ *mock_publicipaddressclient.MockInterface) {},
@@ -124,10 +127,7 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv6 exists",
-			providerServiceFixture("service", v1.ProtocolTCP, 80).
-				WithIPFamilies(v1.IPv6Protocol).
-				WithClusterIP("fd00::1907").
-				Build(),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv6Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
 					ptr.To(azureFx.PublicIPAddress("testCluster-aservice").WithAddress("fe::1").Build()),
@@ -138,10 +138,7 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"IPv6 not exists - should not have suffix",
-			providerServiceFixture("service", v1.ProtocolTCP, 80).
-				WithIPFamilies(v1.IPv6Protocol).
-				WithClusterIP("fd00::1907").
-				Build(),
+			k8sFx.Service().WithUID("service").WithIPFamilies(v1.IPv6Protocol).Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
 					ptr.To(azureFx.PublicIPAddress("testCluster-aservice-IPv6").WithAddress("fe::1").Build()),
@@ -152,10 +149,8 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"DualStack exists",
-			providerServiceFixture("service", v1.ProtocolTCP, 80).
+			k8sFx.Service().WithUID("service").
 				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
-				WithClusterIP("").
-				WithClusterIPs("10.0.0.2", "fd00::1907").
 				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
@@ -168,10 +163,8 @@ func TestExistsPip(t *testing.T) {
 		},
 		{
 			"DualStack, IPv4 not exists",
-			providerServiceFixture("service", v1.ProtocolTCP, 80).
+			k8sFx.Service().WithUID("service").
 				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
-				WithClusterIP("").
-				WithClusterIPs("10.0.0.2", "fd00::1907").
 				Build(),
 			func(client *mock_publicipaddressclient.MockInterface) {
 				pips := []*armnetwork.PublicIPAddress{
@@ -196,7 +189,9 @@ func TestExistsPip(t *testing.T) {
 
 // TODO: Dualstack
 func TestGetLoadBalancer(t *testing.T) {
-	azureFx := fixture.NewFixture().Azure()
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
 
 	lb1 := azureFx.LoadBalancer().WithName("testCluster").Build()
 	lb2 := azureFx.LoadBalancer().WithName("testCluster").
@@ -216,7 +211,7 @@ func TestGetLoadBalancer(t *testing.T) {
 	}{
 		{
 			desc:           "GetLoadBalancer should return true when only public IP exists",
-			service:        providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
+			service:        k8sFx.Service().WithUID("service").Build(),
 			existingLBs:    []*armnetwork.LoadBalancer{lb1},
 			pipExists:      true,
 			expectedGotLB:  true,
@@ -224,7 +219,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:           "GetLoadBalancer should return false when neither public IP nor LB exists",
-			service:        providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
+			service:        k8sFx.Service().WithUID("service").Build(),
 			existingLBs:    []*armnetwork.LoadBalancer{lb1},
 			pipExists:      false,
 			expectedGotLB:  false,
@@ -232,7 +227,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when external service finds external LB",
-			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
+			service:       k8sFx.Service().WithUID("service").Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb2},
 			pipExists:     true,
 			expectedGotLB: true,
@@ -244,7 +239,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when internal service finds internal LB",
-			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			service:       k8sFx.Service().WithUID("service").WithInternalEnabled().Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb3},
 			expectedGotLB: true,
 			expectedStatus: &v1.LoadBalancerStatus{
@@ -255,7 +250,7 @@ func TestGetLoadBalancer(t *testing.T) {
 		},
 		{
 			desc:          "GetLoadBalancer should return true when external service finds previous internal LB",
-			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).Build(),
+			service:       k8sFx.Service().WithUID("service").Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb3},
 			expectedGotLB: true,
 			expectedStatus: &v1.LoadBalancerStatus{
@@ -265,8 +260,8 @@ func TestGetLoadBalancer(t *testing.T) {
 			},
 		},
 		{
-			desc:          "GetLoadBalancer should return true when external service finds external LB",
-			service:       providerServiceFixture("service", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			desc:          "GetLoadBalancer should return true when internal service finds previous external LB",
+			service:       k8sFx.Service().WithUID("service").WithInternalEnabled().Build(),
 			existingLBs:   []*armnetwork.LoadBalancer{lb2},
 			pipExists:     true,
 			expectedGotLB: true,
@@ -523,6 +518,14 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 	const vmCount = 8
 	const availabilitySetCount = 4
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+	tcp80 := v1.ServicePort{
+		Name:     "port-tcp-80",
+		Protocol: v1.ProtocolTCP,
+		Port:     80,
+		NodePort: getBackendPort(80),
+	}
+
 	tests := []struct {
 		desc              string
 		service           v1.Service
@@ -532,34 +535,70 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 		flipService       bool
 	}{
 		{
-			desc:        "external service then flipped to internal should be created and deleted successfully",
-			service:     providerServiceFixture("service1", v1.ProtocolTCP, 80).Build(),
+			desc: "external service then flipped to internal should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service1").
+				WithUID("service1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(tcp80).
+				Build(),
 			flipService: true,
 		},
 		{
-			desc:          "internal service then flipped to external should be created and deleted successfully",
-			service:       providerServiceFixture("service2", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			desc: "internal service then flipped to external should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service2").
+				WithUID("service2").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(tcp80).
+				WithInternalEnabled().
+				Build(),
 			isInternalSvc: true,
 			flipService:   true,
 		},
 		{
-			desc:    "external service should be created and deleted successfully",
-			service: providerServiceFixture("service3", v1.ProtocolTCP, 80).Build(),
+			desc: "external service should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service3").
+				WithUID("service3").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(tcp80).
+				Build(),
 		},
 		{
-			desc:          "internal service should be created and deleted successfully",
-			service:       providerServiceFixture("service4", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			desc: "internal service should be created and deleted successfully",
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service4").
+				WithUID("service4").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(tcp80).
+				WithInternalEnabled().
+				Build(),
 			isInternalSvc: true,
 		},
 		{
 			desc: "annotated service with same resourceGroup should be created and deleted successfully",
-			service: providerServiceFixture("service5", v1.ProtocolTCP, 80).
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service5").
+				WithUID("service5").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(tcp80).
 				WithLoadBalancerResourceGroup("rg").
 				Build(),
 		},
 		{
 			desc: "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
-			service: providerServiceFixture("service6", v1.ProtocolTCP, 80).
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service6").
+				WithUID("service6").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(tcp80).
 				WithLoadBalancerResourceGroup("random-rg").
 				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
 				Build(),
@@ -567,7 +606,12 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 		},
 		{
 			desc: "annotated service with different resourceGroup shouldn't be created but should be deleted successfully",
-			service: providerServiceFixture("service7", v1.ProtocolTCP, 80).
+			service: k8sFx.Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("service7").
+				WithUID("service7").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPorts(tcp80).
 				WithLoadBalancerResourceGroup("random-rg").
 				Build(),
 			expectCreateError: true,
@@ -4772,7 +4816,9 @@ func TestGetServiceLoadBalancerWithExtendedLocation(t *testing.T) {
 }
 
 func TestIsFrontendIPChanged(t *testing.T) {
-	azureFx := fixture.NewFixture().Azure()
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
 
 	testCases := []struct {
 		desc                   string
@@ -4780,7 +4826,6 @@ func TestIsFrontendIPChanged(t *testing.T) {
 		service                v1.Service
 		lbFrontendIPConfigName string
 		annotations            string
-		loadBalancerIP         string
 		existingSubnet         *armnetwork.Subnet
 		existingPIPs           []*armnetwork.PublicIPAddress
 		expectedFlag           bool
@@ -4790,7 +4835,7 @@ func TestIsFrontendIPChanged(t *testing.T) {
 			desc: "isFrontendIPChanged shall return true if config.Name has a prefix of lb's name and " +
 				"config.Name != lbFrontendIPConfigName",
 			config:                 azureFx.FrontendIPConfig("atest1-name").Build(),
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			service:                k8sFx.Service().WithUID("test1").WithInternalEnabled().Build(),
 			lbFrontendIPConfigName: "configName",
 			expectedFlag:           true,
 			expectedError:          false,
@@ -4799,7 +4844,7 @@ func TestIsFrontendIPChanged(t *testing.T) {
 			desc: "isFrontendIPChanged shall return false if config.Name doesn't have a prefix of lb's name " +
 				"and config.Name != lbFrontendIPConfigName",
 			config:                 azureFx.FrontendIPConfig("btest1-name").Build(),
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			service:                k8sFx.Service().WithUID("test1").WithInternalEnabled().Build(),
 			lbFrontendIPConfigName: "configName",
 			expectedFlag:           false,
 			expectedError:          false,
@@ -4811,7 +4856,7 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodStatic).
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			service:                k8sFx.Service().WithInternalEnabled().Build(),
 			expectedFlag:           false,
 			expectedError:          false,
 		},
@@ -4822,7 +4867,7 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithPrivateIPAllocationMethod(armnetwork.IPAllocationMethodDynamic).
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			service:                k8sFx.Service().WithInternalEnabled().Build(),
 			expectedFlag:           false,
 			expectedError:          false,
 		},
@@ -4833,7 +4878,7 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithSubnetID("testSubnet").
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
+			service:                k8sFx.Service().WithInternalEnabled().Build(),
 			annotations:            "testSubnet",
 			existingSubnet:         &armnetwork.Subnet{ID: ptr.To("testSubnet1")},
 			expectedFlag:           true,
@@ -4847,10 +4892,12 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithPrivateIP("1.1.1.1").
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
-			loadBalancerIP:         "1.1.1.1",
-			expectedFlag:           false,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").
+				Build(),
+			expectedFlag:  false,
+			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return false if the service is internal, subnet == nil, " +
@@ -4860,10 +4907,12 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithPrivateIP("1.1.1.1").
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
-			loadBalancerIP:         "1.1.1.1",
-			expectedFlag:           false,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").
+				Build(),
+			expectedFlag:  false,
+			expectedError: false,
 		},
 		{
 			desc: "isFrontendIPChanged shall return true if the service is internal, subnet == nil and " +
@@ -4873,17 +4922,18 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithPrivateIP("1.1.1.2").
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).WithInternalEnabled().Build(),
-			loadBalancerIP:         "1.1.1.1",
-			expectedFlag:           true,
-			expectedError:          false,
+			service: k8sFx.Service().
+				WithInternalEnabled().
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").
+				Build(),
+			expectedFlag:  true,
+			expectedError: false,
 		},
 		{
 			desc:                   "isFrontendIPChanged shall return false if config.PublicIPAddress == nil",
 			config:                 azureFx.FrontendIPConfig("btest1-name").Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).Build(),
-			loadBalancerIP:         "1.1.1.1",
+			service:                k8sFx.Service().WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
 				ptr.To(azureFx.PublicIPAddress("pipName").WithID("pip").WithAddress("1.1.1.1").Build()),
 			},
@@ -4896,8 +4946,7 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithPublicIPID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName").
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).Build(),
-			loadBalancerIP:         "1.1.1.1",
+			service:                k8sFx.Service().WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
 				ptr.To(azureFx.PublicIPAddress("pipName").
 					WithID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName").
@@ -4913,8 +4962,7 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				WithPublicIPID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName1").
 				Build(),
 			lbFrontendIPConfigName: "btest1-name",
-			service:                providerServiceFixture("test1", v1.ProtocolTCP, 80).Build(),
-			loadBalancerIP:         "1.1.1.1",
+			service:                k8sFx.Service().WithLoadBalancerIP(v1.IPv4Protocol, "1.1.1.1").Build(),
 			existingPIPs: []*armnetwork.PublicIPAddress{
 				ptr.To(azureFx.PublicIPAddress("pipName").
 					WithID("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pipName2").
@@ -4945,12 +4993,10 @@ func TestIsFrontendIPChanged(t *testing.T) {
 				}
 			}
 			mockPIPsClient.EXPECT().List(gomock.Any(), "rg").Return(test.existingPIPs, nil).MaxTimes(2)
-			service := test.service
-			setServiceLoadBalancerIP(&service, test.loadBalancerIP)
 			test.service.Annotations[consts.ServiceAnnotationLoadBalancerInternalSubnet] = test.annotations
 			var subnet armnetwork.Subnet
 			flag, rerr := az.isFrontendIPChanged(context.TODO(), "testCluster", test.config,
-				&service, test.lbFrontendIPConfigName, &subnet)
+				&test.service, test.lbFrontendIPConfigName, &subnet)
 			if rerr != nil {
 				fmt.Println(rerr.Error())
 			}
@@ -7132,15 +7178,20 @@ func TestGetServiceLoadBalancerStatus(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
 	az := GetTestCloud(ctrl)
-	// service has the same IP family as internalService.
-	service := providerServiceFixture("service1", v1.ProtocolTCP, 80).Build()
-	internalService := providerServiceFixture("service1", v1.ProtocolTCP, 80).WithInternalEnabled().Build()
+	service := k8sFx.Service().WithUID("service1").WithIPFamilies(v1.IPv4Protocol).Build()
+	internalService := k8sFx.Service().WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithInternalEnabled().
+		Build()
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(&service)
 
 	setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
 
-	azureFx := fixture.NewFixture().Azure()
 	lb1 := azureFx.LoadBalancer().WithName("lb1").Build()
 	lb2 := azureFx.LoadBalancer().WithName("lb2").
 		WithFrontends(azureFx.FrontendIPConfig("aservice1").WithPublicIPID("testCluster-aservice1").WithPrivateIP("private").Build()).
