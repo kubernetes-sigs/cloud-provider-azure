@@ -11561,6 +11561,11 @@ func TestRemoveFrontendIPConfigurationFromLoadBalancerDualStack(t *testing.T) {
 					service := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
 					lb := getTestLoadBalancerDualStack(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), service, consts.LoadBalancerSKUStandard)
 					fips := lb.Properties.FrontendIPConfigurations
+					pips := cloud.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
+					pips.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{
+						{Name: ptr.To("testCluster-aservice1"), Properties: &armnetwork.PublicIPAddressPropertiesFormat{IPAddress: ptr.To("192.0.2.1")}},
+						{Name: ptr.To("testCluster-aservice1-IPv6"), Properties: &armnetwork.PublicIPAddressPropertiesFormat{PublicIPAddressVersion: ptr.To(armnetwork.IPVersionIPv6)}},
+					}, nil)
 					lb.Properties.FrontendIPConfigurations = make([]*armnetwork.FrontendIPConfiguration, frontendCount)
 					lb.Properties.FrontendIPConfigurations[ipv4Index] = fips[0]
 					lb.Properties.FrontendIPConfigurations[ipv6Index] = fips[1]
@@ -11676,6 +11681,72 @@ func TestCleanOrphanedLoadBalancerLBInUseByVMSS(t *testing.T) {
 		err = cloud.cleanOrphanedLoadBalancer(context.TODO(), lb, existingLBs, &service, "test")
 		assert.NoError(t, err)
 	})
+}
+
+func TestReconcileFrontendIPFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		families []v1.IPFamily
+		reverse  bool
+	}{
+		{"replace both on subnet ending in -ipv6", []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol}, false},
+		{"downgrade to IPv4 and change address", []v1.IPFamily{v1.IPv4Protocol}, true},
+		{"downgrade to IPv6 and reuse the IPv4 name", []v1.IPFamily{v1.IPv6Protocol}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := GetTestCloud(gomock.NewController(t))
+			service := getInternalTestServiceDualStack("test", 80)
+			service.Annotations[consts.ServiceAnnotationLoadBalancerInternalSubnet] = "test-ipv6"
+			names := cloud.getFrontendIPConfigNames(&service)
+			lb := getTestLoadBalancer(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("testCluster"), service, "standard")
+			v4 := &armnetwork.FrontendIPConfiguration{
+				Name: ptr.To(names[false]), Zones: to.SliceOfPtrs("1"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{PrivateIPAddress: ptr.To("10.0.0.4")},
+			}
+			v6 := &armnetwork.FrontendIPConfiguration{
+				Name:       ptr.To(names[true]),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{PrivateIPAddressVersion: ptr.To(armnetwork.IPVersionIPv6)},
+			}
+			lb.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{v4, v6}
+			if tc.reverse {
+				lb.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{v6, v4}
+			}
+			service.Spec.IPFamilies = tc.families
+			for _, family := range tc.families {
+				if family == v1.IPv4Protocol {
+					setServiceLoadBalancerIP(&service, "10.0.0.5")
+				} else {
+					setServiceLoadBalancerIP(&service, "2001:db8::5")
+				}
+			}
+			cloud.subnetRepo.(*subnet.MockRepository).EXPECT().Get(gomock.Any(), "rg", "vnet", "test-ipv6").
+				Return(&armnetwork.Subnet{ID: ptr.To("subnet0")}, nil).Times(2)
+			names = cloud.getFrontendIPConfigNames(&service)
+			for _, first := range []bool{true, false} {
+				_, removed, dirty, err := cloud.reconcileFrontendIPConfigs(context.Background(), "testCluster", &service, lb, nil, true, names)
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.Equal(t, first, dirty)
+				if first {
+					assert.ElementsMatch(t, []*armnetwork.FrontendIPConfiguration{v4, v6}, removed)
+				}
+				assert.Len(t, lb.Properties.FrontendIPConfigurations, len(tc.families))
+				for i, family := range tc.families {
+					fip := lb.Properties.FrontendIPConfigurations[i]
+					ipv6 := family == v1.IPv6Protocol
+					assert.Equal(t, names[ipv6], *fip.Name)
+					if ipv6 {
+						assert.Nil(t, fip.Zones)
+						assert.Equal(t, "2001:db8::5", *fip.Properties.PrivateIPAddress)
+					} else {
+						assert.Equal(t, v4.Zones, fip.Zones)
+						assert.Equal(t, "10.0.0.5", *fip.Properties.PrivateIPAddress)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {

@@ -1850,14 +1850,9 @@ func (az *Cloud) isFrontendIPChanged(
 		return false, nil
 	}
 	pipRG := az.getPublicIPAddressResourceGroup(service)
-	var isIPv6 bool
-	var err error
-	if fipIPVersion != nil {
-		isIPv6 = *fipIPVersion == armnetwork.IPVersionIPv6
-	} else {
-		if isIPv6, err = az.isFIPIPv6(service, config); err != nil {
-			return false, err
-		}
+	isIPv6, err := az.isFIPIPv6(ctx, service, config, fipIPVersion)
+	if err != nil {
+		return false, err
 	}
 	loadBalancerIP := getServiceLoadBalancerIP(service, isIPv6)
 	isInternal := requiresInternalLoadBalancer(service)
@@ -2009,14 +2004,9 @@ func (az *Cloud) findFrontendIPConfigsOfService(
 		config := config
 		owns, _, fipIPVersion := az.serviceOwnsFrontendIP(ctx, config, service)
 		if owns {
-			var fipIsIPv6 bool
-			var err error
-			if fipIPVersion != nil {
-				fipIsIPv6 = *fipIPVersion == armnetwork.IPVersionIPv6
-			} else {
-				if fipIsIPv6, err = az.isFIPIPv6(service, config); err != nil {
-					return nil, err
-				}
+			fipIsIPv6, err := az.isFIPIPv6(ctx, service, config, fipIPVersion)
+			if err != nil {
+				return nil, err
 			}
 
 			fipsOfServiceMap[fipIsIPv6] = config
@@ -2210,15 +2200,10 @@ func (az *Cloud) reconcileLoadBalancer(ctx context.Context, clusterName string, 
 			return nil, false, fmt.Errorf("reconcileLoadBalancer for service (%s)(%t): nil ID for frontend IP config", serviceName, wantLb)
 		}
 
-		var isIPv6 bool
-		var err error
 		_, _, fipIPVersion := az.serviceOwnsFrontendIP(ctx, ownedFIPConfig, service)
-		if fipIPVersion != nil {
-			isIPv6 = *fipIPVersion == armnetwork.IPVersionIPv6
-		} else {
-			if isIPv6, err = az.isFIPIPv6(service, ownedFIPConfig); err != nil {
-				return nil, false, err
-			}
+		isIPv6, err := az.isFIPIPv6(ctx, service, ownedFIPConfig, fipIPVersion)
+		if err != nil {
+			return nil, false, err
 		}
 		lbFrontendIPConfigIDs[isIPv6] = *ownedFIPConfig.ID
 	}
@@ -3087,10 +3072,9 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 		}
 	} else {
 		var (
-			previousZone []*string
-			isFipChanged bool
-			subnet       *armnetwork.Subnet
-			existsSubnet bool
+			previousZones = make(map[bool][]*string)
+			subnet        *armnetwork.Subnet
+			existsSubnet  bool
 		)
 
 		if isInternal {
@@ -3114,34 +3098,34 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 			}
 		}
 
+		v4Enabled, v6Enabled := getIPFamiliesEnabled(service)
 		for i := len(newConfigs) - 1; i >= 0; i-- {
 			config := newConfigs[i]
-			isServiceOwnsFrontendIP, _, fipIPVersion := az.serviceOwnsFrontendIP(ctx, config, service)
+			isServiceOwnsFrontendIP, primary, fipIPVersion := az.serviceOwnsFrontendIP(ctx, config, service)
 			if !isServiceOwnsFrontendIP {
 				logger.V(4).Info("the frontend IP configuration does not belong to the service", "service", serviceName, "config", ptr.Deref(config.Name, ""))
 				continue
 			}
 			logger.V(4).Info("checking owned frontend IP configuration", "service", serviceName, "config", ptr.Deref(config.Name, ""))
-			var isIPv6 bool
-			var err error
-			if fipIPVersion != nil {
-				isIPv6 = *fipIPVersion == armnetwork.IPVersionIPv6
-			} else {
-				if isIPv6, err = az.isFIPIPv6(service, config); err != nil {
-					return nil, toDeleteConfigs, false, err
-				}
-			}
-
-			isFipChanged, err = az.isFrontendIPChanged(ctx, clusterName, config, service, lbFrontendIPConfigNames[isIPv6], subnet)
+			isIPv6, err := az.isFIPIPv6(ctx, service, config, fipIPVersion)
 			if err != nil {
 				return nil, toDeleteConfigs, false, err
+			}
+			isFipChanged := primary && ((isIPv6 && !v6Enabled) || (!isIPv6 && !v4Enabled))
+			if !isFipChanged {
+				isFipChanged, err = az.isFrontendIPChanged(ctx, clusterName, config, service, lbFrontendIPConfigNames[isIPv6], subnet)
+				if err != nil {
+					return nil, toDeleteConfigs, false, err
+				}
 			}
 			if isFipChanged {
 				logger.V(2).Info("dropping", "service", serviceName, "wantLb", wantLb, "config", *config.Name)
 				toDeleteConfigs = append(toDeleteConfigs, newConfigs[i])
 				newConfigs = append(newConfigs[:i], newConfigs[i+1:]...)
 				dirtyConfigs = true
-				previousZone = config.Zones
+				if _, seen := previousZones[isIPv6]; !seen || strings.EqualFold(*config.Name, lbFrontendIPConfigNames[isIPv6]) {
+					previousZones[isIPv6] = config.Zones
+				}
 			}
 		}
 
@@ -3213,7 +3197,8 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 			}
 
 			if isInternal {
-				if err := az.getFrontendZones(ctx, newConfig, previousZone, isFipChanged, serviceName, lbFrontendIPConfigNames[isIPv6]); err != nil {
+				previousZone, replaced := previousZones[isIPv6]
+				if err := az.getFrontendZones(ctx, newConfig, previousZone, replaced, serviceName, lbFrontendIPConfigNames[isIPv6]); err != nil {
 					logger.Error(err, "failed to getFrontendZones", "service", serviceName, "wantLb", wantLb)
 					return err
 				}
@@ -3224,7 +3209,6 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 			return nil
 		}
 
-		v4Enabled, v6Enabled := getIPFamiliesEnabled(service)
 		if v4Enabled && ownedFIPConfigMap[false] == nil {
 			if err := addNewFIPOfService(false); err != nil {
 				return nil, toDeleteConfigs, false, err
