@@ -1429,6 +1429,51 @@ func TestValidateServiceResourceNameAnnotations(t *testing.T) {
 	}
 }
 
+func TestGetNICIDFromIPConfigurationID(t *testing.T) {
+	testCases := []struct {
+		desc              string
+		ipConfigurationID string
+		expectedNICID     string
+	}{
+		{
+			desc:              "standard standalone/NAP IP configuration ID",
+			ipConfigurationID: "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/aks-aksmanagedap-d4s1-69vwl-35668088-vmnic-c7ee1387/ipConfigurations/ipconfig1",
+			expectedNICID:     "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/aks-aksmanagedap-d4s1-69vwl-35668088-vmnic-c7ee1387",
+		},
+		{
+			desc:              "mixed-case ARM segments",
+			ipConfigurationID: "/SUBSCRIPTIONS/Sub-1/RESOURCEGROUPS/MC_RG/providers/microsoft.network/NETWORKINTERFACES/My-NIC/IPCONFIGURATIONS/IPConfig2",
+			expectedNICID:     "/SUBSCRIPTIONS/Sub-1/RESOURCEGROUPS/MC_RG/providers/microsoft.network/NETWORKINTERFACES/My-NIC",
+		},
+		{
+			desc:              "unicode resource group name preserves exact prefix",
+			ipConfigurationID: "/subscriptions/sub/resourceGroups/\u0130stanbul-rg/providers/Microsoft.Network/networkInterfaces/nic-1/ipConfigurations/ipconfig1",
+			expectedNICID:     "/subscriptions/sub/resourceGroups/\u0130stanbul-rg/providers/Microsoft.Network/networkInterfaces/nic-1",
+		},
+		{
+			desc:              "VMSS uniform IP configuration ID returns empty",
+			ipConfigurationID: "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachineScaleSets/vmss/virtualMachines/0/networkInterfaces/nic/ipConfigurations/ipconfig1",
+			expectedNICID:     "",
+		},
+		{
+			desc:              "malformed ID returns empty",
+			ipConfigurationID: "invalid-id",
+			expectedNICID:     "",
+		},
+		{
+			desc:              "missing ipConfigurations segment returns empty",
+			ipConfigurationID: "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/nic-1",
+			expectedNICID:     "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			assert.Equal(t, tc.expectedNICID, getNICIDFromIPConfigurationID(tc.ipConfigurationID))
+		})
+	}
+}
+
 func TestGetResourceByIPFamily(t *testing.T) {
 	testcases := []struct {
 		desc             string
