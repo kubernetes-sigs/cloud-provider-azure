@@ -519,12 +519,6 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 	const availabilitySetCount = 4
 
 	k8sFx := fixture.NewFixture().Kubernetes()
-	tcp80 := v1.ServicePort{
-		Name:     "port-tcp-80",
-		Protocol: v1.ProtocolTCP,
-		Port:     80,
-		NodePort: getBackendPort(80),
-	}
 
 	tests := []struct {
 		desc              string
@@ -541,7 +535,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				WithName("service1").
 				WithUID("service1").
 				WithIPFamilies(v1.IPv4Protocol).
-				WithPorts(tcp80).
+				WithPorts(k8sFx.TCPPort(80)).
 				Build(),
 			flipService: true,
 		},
@@ -552,7 +546,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				WithName("service2").
 				WithUID("service2").
 				WithIPFamilies(v1.IPv4Protocol).
-				WithPorts(tcp80).
+				WithPorts(k8sFx.TCPPort(80)).
 				WithInternalEnabled().
 				Build(),
 			isInternalSvc: true,
@@ -565,7 +559,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				WithName("service3").
 				WithUID("service3").
 				WithIPFamilies(v1.IPv4Protocol).
-				WithPorts(tcp80).
+				WithPorts(k8sFx.TCPPort(80)).
 				Build(),
 		},
 		{
@@ -575,7 +569,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				WithName("service4").
 				WithUID("service4").
 				WithIPFamilies(v1.IPv4Protocol).
-				WithPorts(tcp80).
+				WithPorts(k8sFx.TCPPort(80)).
 				WithInternalEnabled().
 				Build(),
 			isInternalSvc: true,
@@ -587,7 +581,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				WithName("service5").
 				WithUID("service5").
 				WithIPFamilies(v1.IPv4Protocol).
-				WithPorts(tcp80).
+				WithPorts(k8sFx.TCPPort(80)).
 				WithLoadBalancerResourceGroup("rg").
 				Build(),
 		},
@@ -598,7 +592,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				WithName("service6").
 				WithUID("service6").
 				WithIPFamilies(v1.IPv4Protocol).
-				WithPorts(tcp80).
+				WithPorts(k8sFx.TCPPort(80)).
 				WithLoadBalancerResourceGroup("random-rg").
 				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
 				Build(),
@@ -611,7 +605,7 @@ func TestEnsureLoadBalancerDeleted(t *testing.T) {
 				WithName("service7").
 				WithUID("service7").
 				WithIPFamilies(v1.IPv4Protocol).
-				WithPorts(tcp80).
+				WithPorts(k8sFx.TCPPort(80)).
 				WithLoadBalancerResourceGroup("random-rg").
 				Build(),
 			expectCreateError: true,

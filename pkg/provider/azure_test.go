@@ -499,12 +499,7 @@ func TestReconcileLoadBalancerAddServiceOnInternalSubnet(t *testing.T) {
 		WithUID("service1").
 		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
 		WithInternalEnabled().
-		WithPorts(v1.ServicePort{
-			Name:     "port-tcp-80",
-			Protocol: v1.ProtocolTCP,
-			Port:     80,
-			NodePort: getBackendPort(80),
-		}).
+		WithPorts(k8sFx.TCPPort(80)).
 		Build()
 	validateTestSubnet(t, az, &svc)
 

@@ -17,6 +17,7 @@ limitations under the License.
 package fixture
 
 import (
+	"fmt"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
@@ -27,6 +28,16 @@ import (
 )
 
 type KubernetesFixture struct{}
+
+// TCPPort uses the provider tests' NodePort convention, not the default Service ports.
+func (f *KubernetesFixture) TCPPort(port int32) v1.ServicePort {
+	return v1.ServicePort{
+		Name:     fmt.Sprintf("port-tcp-%d", port),
+		Protocol: v1.ProtocolTCP,
+		Port:     port,
+		NodePort: port + 10000,
+	}
+}
 
 func (f *KubernetesFixture) Service() *KubernetesServiceFixture {
 	return &KubernetesServiceFixture{
