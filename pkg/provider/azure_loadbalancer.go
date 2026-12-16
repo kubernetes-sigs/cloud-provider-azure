@@ -2333,6 +2333,21 @@ func (az *Cloud) reconcileLoadBalancer(ctx context.Context, clusterName string, 
 		}
 	}
 
+	// Remove obsolete pools only after Azure has persisted the rule changes.
+	// Host reconciliation must see the refreshed pools, including in multi-SLB mode.
+	// Cleanup is best-effort so that a stuck pool does not block host reconciliation;
+	// it fails only when the LB cannot be refreshed after a change.
+	if lb.Properties != nil && len(lb.Properties.FrontendIPConfigurations) > 0 {
+		updatedLB, err := az.cleanupUnusedBackendPools(ctx, clusterName, service, lb, wantLb, dirtyLb)
+		if err != nil {
+			return nil, false, err
+		}
+		if updatedLB != lb {
+			lb = updatedLB
+			addOrUpdateLBInList(&existingLBs, lb)
+		}
+	}
+
 	if wantLb && nodes != nil && !isBackendPoolPreConfigured {
 		// Add the machines to the backend pool if they're not already
 		vmSetName := az.mapLoadBalancerNameToVMSet(lbName, clusterName)
