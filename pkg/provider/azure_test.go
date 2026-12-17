@@ -46,6 +46,7 @@ import (
 	servicehelpers "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient/mock_interfaceclient"
@@ -477,7 +478,6 @@ func setMockLBs(az *Cloud, expectedLBs *[]*armnetwork.LoadBalancer, svcName stri
 	mockLBsClient.EXPECT().List(gomock.Any(), az.ResourceGroup).Return((*expectedLBs), nil).MaxTimes(4)
 	mockLBsClient.EXPECT().List(gomock.Any(), gomock.Not(az.ResourceGroup)).Return([]*armnetwork.LoadBalancer{}, &azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: cloudprovider.InstanceNotFound.Error()}).AnyTimes()
 	mockLBsClient.EXPECT().Get(gomock.Any(), gomock.Not(az.ResourceGroup), gomock.Any(), gomock.Any()).Return(&armnetwork.LoadBalancer{}, &azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: cloudprovider.InstanceNotFound.Error()}).AnyTimes()
-	mockLBsClient.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).MaxTimes(1)
 
 	return expectedLBName
 }
@@ -491,7 +491,13 @@ func TestReconcileLoadBalancerAddServiceOnInternalSubnet(t *testing.T) {
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc := getInternalTestServiceDualStack("service1", 80)
+	k8sFx := fixture.NewFixture().Kubernetes()
+	svc := k8sFx.Service().
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithInternalEnabled().
+		WithPorts(k8sFx.TCPPort(80)).
+		Build()
 	validateTestSubnet(t, az, &svc)
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
@@ -1273,13 +1279,6 @@ func getTestServiceWithAnnotation(identifier string, annotations map[string]stri
 	for k, v := range annotations {
 		svc.Annotations[k] = v
 	}
-	return svc
-}
-
-func getResourceGroupTestService(identifier, resourceGroup, loadBalancerIP string, requestedPorts ...int32) v1.Service {
-	svc := getTestService(identifier, v1.ProtocolTCP, nil, false, requestedPorts...)
-	setServiceLoadBalancerIP(&svc, loadBalancerIP)
-	svc.Annotations[consts.ServiceAnnotationLoadBalancerResourceGroup] = resourceGroup
 	return svc
 }
 
