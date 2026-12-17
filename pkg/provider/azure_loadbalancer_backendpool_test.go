@@ -552,6 +552,152 @@ func TestEnsureHostsInPoolNodeIP(t *testing.T) {
 	}
 }
 
+func TestCleanupUnusedBackendPools(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		nic           bool
+		detachFail    bool
+		stillAttached bool
+		deleteFail    bool
+		refreshFail   bool
+		shared        bool
+		staleGetFail  bool
+		wantPools     int
+		wantErr       bool
+	}{
+		{name: "nodeIP removes obsolete IPv6 pool", wantPools: 1},
+		{name: "nodeIPConfiguration detaches only IPv6", nic: true, wantPools: 1},
+		{name: "detach failure skips deletion", nic: true, detachFail: true, wantPools: 2},
+		{name: "IP configurations left after detach skip deletion", nic: true, stillAttached: true, wantPools: 2},
+		{name: "deletion failure keeps the pool", deleteFail: true, wantPools: 2},
+		{name: "refresh failure after deletion returns an error", refreshFail: true, wantErr: true},
+		{name: "refresh failure before any change skips the pool", staleGetFail: true, wantPools: 2},
+		{name: "another Service acquired the pool since the cached read", shared: true, wantPools: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			az := GetTestCloud(ctrl)
+			az.LoadBalancerBackendPoolConfigurationType = consts.LoadBalancerBackendPoolConfigurationTypeNodeIP
+			svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+			ids := az.getBackendPoolIDs("cluster", "lb")
+			v4 := &armnetwork.BackendAddressPool{Name: ptr.To("cluster"), ID: ptr.To(ids[false]), Properties: &armnetwork.BackendAddressPoolPropertiesFormat{}}
+			v6 := &armnetwork.BackendAddressPool{Name: ptr.To("cluster-IPv6"), ID: ptr.To(ids[true]), Properties: &armnetwork.BackendAddressPoolPropertiesFormat{}}
+			newLB := func(pools ...*armnetwork.BackendAddressPool) *armnetwork.LoadBalancer {
+				return &armnetwork.LoadBalancer{Name: ptr.To("lb"), Properties: &armnetwork.LoadBalancerPropertiesFormat{BackendAddressPools: pools}}
+			}
+			lb := newLB(v4, v6)
+			client := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
+			mockGet := func(result *armnetwork.LoadBalancer) {
+				client.EXPECT().Get(gomock.Any(), "rg", "lb", gomock.Any()).Return(result, nil)
+			}
+			attemptDelete := !tc.shared && !tc.staleGetFail && !tc.detachFail && !tc.stillAttached
+			if tc.nic {
+				az.LoadBalancerBackendPoolConfigurationType = consts.LoadBalancerBackendPoolConfigurationTypeNodeIPConfiguration
+				vmSet := NewMockVMSet(ctrl)
+				az.VMSet = vmSet
+				v6.Properties.BackendIPConfigurations = []*armnetwork.InterfaceIPConfiguration{{ID: ptr.To("nic-v6")}}
+				detach := vmSet.EXPECT().EnsureBackendPoolDeleted(gomock.Any(), &svc, []string{ids[true]}, gomock.Any(), []*armnetwork.BackendAddressPool{v6}, true)
+				switch {
+				case tc.detachFail:
+					detach.Return(false, errors.New("detach failed"))
+					mockGet(newLB(v4, v6))
+				case tc.stillAttached:
+					detach.Return(false, nil)
+					mockGet(newLB(v4, v6))
+				default:
+					detach.Return(true, nil)
+					detached := *v6
+					detached.Properties = &armnetwork.BackendAddressPoolPropertiesFormat{}
+					mockGet(newLB(v4, &detached))
+				}
+			}
+			if tc.shared {
+				latest := newLB(v4, v6)
+				latest.Properties.LoadBalancingRules = []*armnetwork.LoadBalancingRule{{Properties: &armnetwork.LoadBalancingRulePropertiesFormat{
+					BackendAddressPools: []*armnetwork.SubResource{{ID: ptr.To(strings.ToUpper(ids[true]))}},
+				}}}
+				mockGet(latest)
+			}
+			if tc.staleGetFail {
+				client.EXPECT().Get(gomock.Any(), "rg", "lb", gomock.Any()).Return(nil, errors.New("get failed"))
+			}
+			if attemptDelete {
+				pools := az.NetworkClientFactory.GetBackendAddressPoolClient().(*mock_backendaddresspoolclient.MockInterface)
+				deleteCall := pools.EXPECT().Delete(gomock.Any(), "rg", "lb", "cluster-IPv6")
+				switch {
+				case tc.deleteFail:
+					deleteCall.Return(errors.New("delete failed"))
+					mockGet(newLB(v4, v6))
+				case tc.refreshFail:
+					deleteCall.Return(nil)
+					client.EXPECT().Get(gomock.Any(), "rg", "lb", gomock.Any()).Return(nil, errors.New("get failed"))
+				default:
+					deleteCall.Return(nil)
+					mockGet(newLB(v4))
+				}
+			}
+			got, err := az.cleanupUnusedBackendPools(context.Background(), "cluster", &svc, lb, true, !tc.shared && !tc.staleGetFail)
+			if tc.wantErr {
+				var stale staleLBError
+				assert.ErrorAs(t, err, &stale)
+				return
+			}
+			if !assert.NoError(t, err) {
+				return
+			}
+			var names []string
+			for _, bp := range got.Properties.BackendAddressPools {
+				names = append(names, *bp.Name)
+			}
+			assert.Equal(t, []string{"cluster", "cluster-IPv6"}[:tc.wantPools], names)
+			if tc.wantPools == 1 {
+				// The pool is gone, so a second pass is a no-op.
+				again, err := az.cleanupUnusedBackendPools(context.Background(), "cluster", &svc, got, true, false)
+				assert.NoError(t, err)
+				assert.Same(t, got, again)
+			}
+		})
+	}
+}
+
+func TestCleanupRetainsProtectedBackendPools(t *testing.T) {
+	az := GetTestCloud(gomock.NewController(t))
+	az.LoadBalancerBackendPoolConfigurationType = consts.LoadBalancerBackendPoolConfigurationTypeNodeIP
+	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	id := az.getBackendPoolIDs("cluster", "lb")[true]
+	ref := &armnetwork.SubResource{ID: &id}
+	for _, tc := range []struct {
+		name string
+		set  func(*armnetwork.LoadBalancerPropertiesFormat, *armnetwork.BackendAddressPool)
+	}{
+		{"foreign pool ID", func(_ *armnetwork.LoadBalancerPropertiesFormat, bp *armnetwork.BackendAddressPool) {
+			bp.ID = ptr.To(az.getBackendPoolIDs("cluster", "other")[true])
+		}},
+		{"outbound rule", func(p *armnetwork.LoadBalancerPropertiesFormat, _ *armnetwork.BackendAddressPool) {
+			p.OutboundRules = []*armnetwork.OutboundRule{{Properties: &armnetwork.OutboundRulePropertiesFormat{BackendAddressPool: ref}}}
+		}},
+		{"inbound NAT rule", func(p *armnetwork.LoadBalancerPropertiesFormat, _ *armnetwork.BackendAddressPool) {
+			p.InboundNatRules = []*armnetwork.InboundNatRule{{Properties: &armnetwork.InboundNatRulePropertiesFormat{BackendAddressPool: ref}}}
+		}},
+		{"reverse reference", func(_ *armnetwork.LoadBalancerPropertiesFormat, bp *armnetwork.BackendAddressPool) {
+			bp.Properties.LoadBalancingRules = []*armnetwork.SubResource{{ID: ptr.To("other-rule")}}
+		}},
+		{"preconfigured pool", func(_ *armnetwork.LoadBalancerPropertiesFormat, _ *armnetwork.BackendAddressPool) {
+			az.PreConfiguredBackendPoolLoadBalancerTypes = consts.PreConfiguredBackendPoolLoadBalancerTypesAll
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			az.PreConfiguredBackendPoolLoadBalancerTypes = ""
+			pool := &armnetwork.BackendAddressPool{Name: ptr.To("cluster-IPv6"), ID: &id, Properties: &armnetwork.BackendAddressPoolPropertiesFormat{}}
+			lb := &armnetwork.LoadBalancer{Name: ptr.To("lb"), Properties: &armnetwork.LoadBalancerPropertiesFormat{BackendAddressPools: []*armnetwork.BackendAddressPool{pool}}}
+			tc.set(lb.Properties, pool)
+			got, err := az.cleanupUnusedBackendPools(context.Background(), "cluster", &svc, lb, true, true)
+			assert.NoError(t, err)
+			assert.Same(t, lb, got)
+		})
+	}
+}
+
 func TestIsLBBackendPoolsExisting(t *testing.T) {
 	testcases := []struct {
 		desc               string
