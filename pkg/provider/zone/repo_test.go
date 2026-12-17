@@ -22,34 +22,90 @@ import (
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/providerclient/mock_providerclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
 
 func TestRepo_ListZones(t *testing.T) {
-	t.Run("return zones", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+	for _, tc := range []struct {
+		name     string
+		provider *armresources.Provider
+		expected map[string][]string
+	}{
+		{
+			name: "public IP zones are independent of other resources",
+			provider: &armresources.Provider{ResourceTypes: []*armresources.ProviderResourceType{
+				{
+					ResourceType: to.Ptr("loadBalancers"),
+					ZoneMappings: []*armresources.ZoneMapping{{
+						Location: to.Ptr("East US 2"),
+						Zones:    to.SliceOfPtrs("1", "2", "3", "4"),
+					}},
+				},
+				{
+					ResourceType: to.Ptr("PUBLICIPADDRESSES"),
+					ZoneMappings: []*armresources.ZoneMapping{{
+						Location: to.Ptr("East US 2"),
+						Zones:    to.SliceOfPtrs("1", "2", "3"),
+					}},
+				},
+			}},
+			expected: map[string][]string{"eastus2": {"1", "2", "3"}},
+		},
+		{
+			name:     "absent resource metadata",
+			provider: &armresources.Provider{},
+			expected: map[string][]string{},
+		},
+		{
+			name: "absent zone mappings",
+			provider: &armresources.Provider{ResourceTypes: []*armresources.ProviderResourceType{{
+				ResourceType: to.Ptr(consts.PublicIPAddressResourceType),
+			}}},
+			expected: map[string][]string{},
+		},
+		{
+			name: "mixed validity retains valid zones",
+			provider: &armresources.Provider{ResourceTypes: []*armresources.ProviderResourceType{
+				nil,
+				{},
+				{
+					ResourceType: to.Ptr(consts.PublicIPAddressResourceType),
+					ZoneMappings: []*armresources.ZoneMapping{
+						nil,
+						{Zones: to.SliceOfPtrs("4")},
+						{Location: to.Ptr(""), Zones: to.SliceOfPtrs("4")},
+						{Location: to.Ptr(" \t "), Zones: to.SliceOfPtrs("4")},
+						{
+							Location: to.Ptr(" East US 2 "),
+							Zones:    []*string{to.Ptr("1"), nil, to.Ptr(""), to.Ptr(" "), to.Ptr("2"), to.Ptr("3")},
+						},
+						{Location: to.Ptr("West US")},
+					},
+				},
+			}},
+			expected: map[string][]string{"eastus2": {"1", "2", "3"}, "westus": {}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
 
-		client := mock_providerclient.NewMockInterface(ctrl)
-		repo, err := NewRepo(client)
-		assert.NoError(t, err)
+			client := mock_providerclient.NewMockInterface(ctrl)
+			repo, err := NewRepo(client)
+			assert.NoError(t, err)
 
-		expectedZones := map[string][]*string{
-			"k1": {to.Ptr("zone1"), to.Ptr("zone2")},
-			"k2": {to.Ptr("zone3"), to.Ptr("zone4")},
-		}
-		client.EXPECT().GetVirtualMachineSupportedZones(gomock.Any()).Return(expectedZones, nil).Times(1)
+			client.EXPECT().GetProvider(gomock.Any(), consts.NetworkProviderNamespace).Return(tc.provider, nil).Times(1)
 
-		zones, err := repo.ListZones(context.Background())
-		assert.NoError(t, err)
-		assert.Equal(t, map[string][]string{
-			"k1": {"zone1", "zone2"},
-			"k2": {"zone3", "zone4"},
-		}, zones)
-	})
+			zones, err := repo.ListZones(context.Background())
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expected, zones)
+		})
+	}
 
 	t.Run("return error", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -60,7 +116,7 @@ func TestRepo_ListZones(t *testing.T) {
 		assert.NoError(t, err)
 
 		expectedErr := fmt.Errorf("error")
-		client.EXPECT().GetVirtualMachineSupportedZones(gomock.Any()).Return(nil, expectedErr).Times(1)
+		client.EXPECT().GetProvider(gomock.Any(), consts.NetworkProviderNamespace).Return(nil, expectedErr).Times(1)
 
 		_, err = repo.ListZones(context.Background())
 		assert.ErrorIs(t, err, expectedErr)
