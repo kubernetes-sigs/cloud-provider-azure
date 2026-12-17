@@ -503,17 +503,70 @@ func getResourceByIPFamily(resource string, isDualStack, isIPv6 bool) string {
 	return resource
 }
 
-// isFIPIPv6 checks if the frontend IP configuration is of IPv6.
-// NOTICE: isFIPIPv6 assumes the FIP is owned by the Service and it is the primary Service.
-func (az *Cloud) isFIPIPv6(service *v1.Service, fip *armnetwork.FrontendIPConfiguration) (bool, error) {
-	isDualStack := isServiceDualStack(service)
-	if !isDualStack {
-		if len(service.Spec.IPFamilies) == 0 {
-			return false, nil
-		}
-		return service.Spec.IPFamilies[0] == v1.IPv6Protocol, nil
+// isFIPIPv6 resolves the existing frontend independently of the desired Service
+// families. Ownership checks may have already resolved a shared frontend's version.
+func (az *Cloud) isFIPIPv6(ctx context.Context, service *v1.Service, fip *armnetwork.FrontendIPConfiguration, version *armnetwork.IPVersion) (bool, error) {
+	if version != nil {
+		return *version == armnetwork.IPVersionIPv6, nil
 	}
-	return managedResourceHasIPv6Suffix(ptr.Deref(fip.Name, "")), nil
+	if fip != nil && fip.Properties != nil {
+		props := fip.Properties
+		address := props.PrivateIPAddress
+		version = props.PrivateIPAddressVersion
+		if pip := props.PublicIPAddress; pip != nil {
+			var err error
+			version, address, err = az.frontendPublicIPInfo(ctx, pip)
+			if err != nil {
+				return false, err
+			}
+		}
+		if version != nil {
+			return *version == armnetwork.IPVersionIPv6, nil
+		}
+		if address != nil {
+			ip := net.ParseIP(*address)
+			if ip == nil {
+				return false, fmt.Errorf("invalid IP address for frontend %q", ptr.Deref(fip.Name, ""))
+			}
+			return ip.To4() == nil, nil
+		}
+	}
+
+	// Unallocated frontends may only have a name. A single-stack IPv6
+	// frontend has no family suffix, and a subnet can itself end in -IPv6.
+	if fip != nil && managedResourceHasIPv6Suffix(ptr.Deref(fip.Name, "")) &&
+		!strings.EqualFold(*fip.Name, az.getDefaultFrontendIPConfigName(service)) {
+		return true, nil
+	}
+
+	v4, v6 := getIPFamiliesEnabled(service)
+	return v6 && !v4, nil
+}
+
+func (az *Cloud) frontendPublicIPInfo(ctx context.Context, pip *armnetwork.PublicIPAddress) (*armnetwork.IPVersion, *string, error) {
+	if p := pip.Properties; p != nil && (p.PublicIPAddressVersion != nil || p.IPAddress != nil) {
+		return p.PublicIPAddressVersion, p.IPAddress, nil
+	}
+	// Only a full ARM reference identifies the resource group to query.
+	if pip.ID == nil || !strings.Contains(*pip.ID, "/") {
+		return nil, nil, nil
+	}
+	rg, err := getPIPRGFromID(strings.ToLower(*pip.ID))
+	if err != nil {
+		return nil, nil, err
+	}
+	name, err := getLastSegment(*pip.ID, "/")
+	if err != nil {
+		return nil, nil, err
+	}
+	resolved, found, err := az.getPublicIPAddress(ctx, rg, name, azcache.CacheReadTypeDefault)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolving frontend public IP %q: %w", name, err)
+	}
+	if !found || resolved.Properties == nil {
+		return nil, nil, nil
+	}
+	return resolved.Properties.PublicIPAddressVersion, resolved.Properties.IPAddress, nil
 }
 
 // getResourceIDPrefix returns a substring from the provided one between beginning and the last "/".
