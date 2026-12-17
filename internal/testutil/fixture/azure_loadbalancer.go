@@ -36,6 +36,63 @@ type AzureLoadBalancerFixture struct {
 	lb *armnetwork.LoadBalancer
 }
 
+func (f *AzureLoadBalancerFixture) WithName(name string) *AzureLoadBalancerFixture {
+	f.lb.Name = ptr.To(name)
+	return f
+}
+
+func (f *AzureLoadBalancerFixture) WithFrontends(frontends ...*armnetwork.FrontendIPConfiguration) *AzureLoadBalancerFixture {
+	f.lb.Properties.FrontendIPConfigurations = frontends
+	return f
+}
+
+type AzureFrontendIPConfigurationFixture struct {
+	frontend *armnetwork.FrontendIPConfiguration
+}
+
+func (f *AzureFixture) FrontendIPConfig(name string) *AzureFrontendIPConfigurationFixture {
+	return &AzureFrontendIPConfigurationFixture{
+		frontend: &armnetwork.FrontendIPConfiguration{
+			Name:       ptr.To(name),
+			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{},
+		},
+	}
+}
+
+func (f *AzureFrontendIPConfigurationFixture) WithPublicIP(pip *armnetwork.PublicIPAddress) *AzureFrontendIPConfigurationFixture {
+	f.frontend.Properties.PublicIPAddress = pip
+	return f
+}
+
+func (f *AzureFrontendIPConfigurationFixture) WithPublicIPID(id string) *AzureFrontendIPConfigurationFixture {
+	f.frontend.Properties.PublicIPAddress = &armnetwork.PublicIPAddress{ID: ptr.To(id)}
+	return f
+}
+
+func (f *AzureFrontendIPConfigurationFixture) WithPublicIPPrefixID(id string) *AzureFrontendIPConfigurationFixture {
+	f.frontend.Properties.PublicIPPrefix = &armnetwork.SubResource{ID: ptr.To(id)}
+	return f
+}
+
+func (f *AzureFrontendIPConfigurationFixture) WithPrivateIP(ip string) *AzureFrontendIPConfigurationFixture {
+	f.frontend.Properties.PrivateIPAddress = ptr.To(ip)
+	return f
+}
+
+func (f *AzureFrontendIPConfigurationFixture) WithPrivateIPAllocationMethod(method armnetwork.IPAllocationMethod) *AzureFrontendIPConfigurationFixture {
+	f.frontend.Properties.PrivateIPAllocationMethod = ptr.To(method)
+	return f
+}
+
+func (f *AzureFrontendIPConfigurationFixture) WithSubnetID(id string) *AzureFrontendIPConfigurationFixture {
+	f.frontend.Properties.Subnet = &armnetwork.Subnet{ID: ptr.To(id)}
+	return f
+}
+
+func (f *AzureFrontendIPConfigurationFixture) Build() *armnetwork.FrontendIPConfiguration {
+	return f.frontend
+}
+
 func (f *AzureLoadBalancerFixture) Build() *armnetwork.LoadBalancer {
 	return f.lb
 }
@@ -94,4 +151,66 @@ func (f *AzureLoadBalancerFixture) AdditionalIPv6Addresses() []string {
 
 func (f *AzureLoadBalancerFixture) AdditionalAddresses() []string {
 	return append(f.AdditionalIPv4Addresses(), f.AdditionalIPv6Addresses()...)
+}
+
+type AzureLoadBalancingRuleFixture struct {
+	rule *armnetwork.LoadBalancingRule
+}
+
+func (f *AzureFixture) LoadBalancingRule(name string) *AzureLoadBalancingRuleFixture {
+	return &AzureLoadBalancingRuleFixture{
+		rule: &armnetwork.LoadBalancingRule{
+			Name:       ptr.To(name),
+			Properties: &armnetwork.LoadBalancingRulePropertiesFormat{},
+		},
+	}
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithProtocol(protocol armnetwork.TransportProtocol) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.Protocol = ptr.To(protocol)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithEnableTCPReset(enabled bool) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.EnableTCPReset = ptr.To(enabled)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithFrontendPort(port int32) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.FrontendPort = ptr.To(port)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithBackendPort(port int32) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.BackendPort = ptr.To(port)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithIdleTimeoutInMinutes(timeout int32) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.IdleTimeoutInMinutes = ptr.To(timeout)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithLoadDistribution(dist armnetwork.LoadDistribution) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.LoadDistribution = ptr.To(dist)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithProbeID(id string) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.Probe = &armnetwork.SubResource{ID: ptr.To(id)}
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithFrontendIPConfigID(id string) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.FrontendIPConfiguration = &armnetwork.SubResource{ID: ptr.To(id)}
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithBackendAddressPoolID(id string) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.BackendAddressPool = &armnetwork.SubResource{ID: ptr.To(id)}
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) Build() *armnetwork.LoadBalancingRule {
+	return f.rule
 }
