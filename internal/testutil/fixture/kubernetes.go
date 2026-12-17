@@ -98,8 +98,37 @@ func (f *KubernetesServiceFixture) WithUID(uid types.UID) *KubernetesServiceFixt
 	return f
 }
 
+func (f *KubernetesServiceFixture) WithLabels(labels map[string]string) *KubernetesServiceFixture {
+	f.svc.Labels = labels
+	return f
+}
+
+// WithAnnotations retains the supplied map. A nil map becomes writable.
+func (f *KubernetesServiceFixture) WithAnnotations(annotations map[string]string) *KubernetesServiceFixture {
+	if annotations == nil {
+		annotations = make(map[string]string)
+	}
+	f.svc.Annotations = annotations
+	return f
+}
+
 func (f *KubernetesServiceFixture) WithPorts(ports ...v1.ServicePort) *KubernetesServiceFixture {
 	f.svc.Spec.Ports = ports
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithExternalTrafficPolicy(policy v1.ServiceExternalTrafficPolicy) *KubernetesServiceFixture {
+	f.svc.Spec.ExternalTrafficPolicy = policy
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithHealthCheckNodePort(port int32) *KubernetesServiceFixture {
+	f.svc.Spec.HealthCheckNodePort = port
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithSessionAffinity(affinity v1.ServiceAffinity) *KubernetesServiceFixture {
+	f.svc.Spec.SessionAffinity = affinity
 	return f
 }
 
@@ -115,6 +144,17 @@ func (f *KubernetesServiceFixture) WithInternalSubnet(subnet string) *Kubernetes
 
 func (f *KubernetesServiceFixture) WithLoadBalancerResourceGroup(rg string) *KubernetesServiceFixture {
 	f.svc.Annotations[consts.ServiceAnnotationLoadBalancerResourceGroup] = rg
+	return f
+}
+
+// WithSpecLoadBalancerIP sets the legacy spec field rather than an IP-family annotation.
+func (f *KubernetesServiceFixture) WithSpecLoadBalancerIP(ip string) *KubernetesServiceFixture {
+	f.svc.Spec.LoadBalancerIP = ip
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithAdditionalPublicIPs(ips ...string) *KubernetesServiceFixture {
+	f.svc.Annotations[consts.ServiceAnnotationAdditionalPublicIPs] = strings.Join(ips, ",")
 	return f
 }
 
@@ -136,6 +176,18 @@ func (f *KubernetesServiceFixture) WithPIPName(family v1.IPFamily, name string) 
 		f.svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = name
 	case v1.IPv6Protocol:
 		f.svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[true]] = name
+	default:
+		panic("unsupported IP family: " + string(family))
+	}
+	return f
+}
+
+func (f *KubernetesServiceFixture) WithPIPPrefixID(family v1.IPFamily, id string) *KubernetesServiceFixture {
+	switch family {
+	case v1.IPv4Protocol:
+		f.svc.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]] = id
+	case v1.IPv6Protocol:
+		f.svc.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[true]] = id
 	default:
 		panic("unsupported IP family: " + string(family))
 	}
