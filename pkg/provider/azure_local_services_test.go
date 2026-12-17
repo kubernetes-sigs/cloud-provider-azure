@@ -49,6 +49,7 @@ import (
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/policy/retryrepectthrottled"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -322,8 +323,11 @@ func TestLoadBalancerBackendPoolUpdater(t *testing.T) {
 			if tc.changeLB {
 				cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb2"})
 			}
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			svc.Namespace = "ns1"
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace("ns1").
+				WithName("svc1").
+				WithUID("svc1").
+				Build()
 			client := fake.NewSimpleClientset(&svc)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -489,8 +493,11 @@ func TestLoadBalancerBackendPoolUpdaterFailed(t *testing.T) {
 			cloud := GetTestCloud(ctrl)
 			cloud.localServiceNameToServiceInfoMap = sync.Map{}
 			cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			svc.Namespace = "ns1"
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace("ns1").
+				WithName("svc1").
+				WithUID("svc1").
+				Build()
 			client := fake.NewSimpleClientset(&svc)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -660,8 +667,11 @@ func TestEndpointSlicesInformer(t *testing.T) {
 			if !tc.notLocal {
 				cloud.localServiceNameToServiceInfoMap.Store("test/svc1", &serviceInfo{lbName: "lb1"})
 			}
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			svc.Namespace = "test"
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace("test").
+				WithName("svc1").
+				WithUID("svc1").
+				Build()
 			client := fake.NewSimpleClientset(&svc, tc.existingEPS)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -774,8 +784,11 @@ func TestEndpointSlicesInformerDeduplicatesNodeIPs(t *testing.T) {
 				"node2": utilsets.NewString("10.0.0.2"),
 			}
 
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			svc.Namespace = "test"
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace("test").
+				WithName("svc1").
+				WithUID("svc1").
+				Build()
 			client := fake.NewSimpleClientset(&svc, tc.existingEPS)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -822,9 +835,12 @@ func TestNodeAndEndpointSliceInformersConcurrentAccess(t *testing.T) {
 	node2 := node1.DeepCopy()
 	node2.Name = "node2"
 	node2.Status.Addresses[0].Address = "10.0.0.2"
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-	svc.Namespace = "test"
-	svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace("test").
+		WithName("svc1").
+		WithUID("svc1").
+		WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+		Build()
 	eps := getTestEndpointSlice("eps1", "test", "svc1", "node1")
 	client := fake.NewSimpleClientset(node1, node2, &svc, eps)
 	az.KubeClient = client
@@ -986,9 +1002,12 @@ func TestEndpointSlicesInformerQueuesOperationsWithServiceUID(t *testing.T) {
 				"node1": utilsets.NewString("10.0.0.1"),
 				"node2": utilsets.NewString("10.0.0.2"),
 			}
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			svc.UID = currentSvcUID
-			svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID(currentSvcUID).
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				Build()
 			if tc.serviceDeleting {
 				now := metav1.Now()
 				svc.DeletionTimestamp = &now
@@ -1044,8 +1063,11 @@ func TestEndpointSlicesInformerQueuesOperationsWithServiceUID(t *testing.T) {
 }
 
 func TestGetLocalServiceEndpointsNodeNamesFiltersStaleServiceUIDs(t *testing.T) {
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-	svc.UID = "current-service-uid"
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("svc1").
+		WithUID("current-service-uid").
+		Build()
 	staleSlice := getTestEndpointSlice("stale-service-slice", svc.Namespace, svc.Name, "stale-service-node")
 	staleSlice.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: "v1", Kind: "Service", Name: svc.Name, UID: "other-service-uid", Controller: ptr.To(true),
@@ -1107,8 +1129,11 @@ func TestGetBackendPoolNamesAndIDsForService(t *testing.T) {
 	cloud.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{
 		{},
 	}
-	svc := getTestService("test", v1.ProtocolTCP, nil, false)
-	svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("test").
+		WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+		Build()
 	_ = cloud.getBackendPoolNamesForService(&svc, "test")
 	_ = cloud.getBackendPoolIDsForService(&svc, "test", "lb")
 }
@@ -1132,8 +1157,11 @@ func TestCheckAndApplyLocalServiceBackendPoolUpdates(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			cloud := GetTestCloud(ctrl)
 			cloud.localServiceNameToServiceInfoMap.Store("default/svc1", &serviceInfo{lbName: "lb1"})
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			svc.UID = "current-service-uid"
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("current-service-uid").
+				Build()
 			client := fake.NewSimpleClientset(&svc)
 			cloud.KubeClient = client
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
@@ -1593,8 +1621,11 @@ func TestLoadBalancerBackendPoolUpdaterSerializesWithServiceReconcileLock(t *tes
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-	svc.Namespace = "ns1"
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace("ns1").
+		WithName("svc1").
+		WithUID("svc1").
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1658,8 +1689,11 @@ func TestLoadBalancerBackendPoolUpdaterAddOperationNotBlockedDuringProcess(t *te
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-	svc.Namespace = "ns1"
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace("ns1").
+		WithName("svc1").
+		WithUID("svc1").
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1767,8 +1801,11 @@ func TestLoadBalancerBackendPoolUpdaterCompletesOnUnlockFailure(t *testing.T) {
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-	svc.Namespace = "ns1"
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace("ns1").
+		WithName("svc1").
+		WithUID("svc1").
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1825,8 +1862,11 @@ func TestLoadBalancerBackendPoolUpdaterFiltersOperationsWhenLBChangedDuringProce
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-	svc.Namespace = "ns1"
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace("ns1").
+		WithName("svc1").
+		WithUID("svc1").
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1882,8 +1922,11 @@ func TestLoadBalancerBackendPoolUpdaterRemoveOperationCancelsOperationsBeforeDra
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-	svc.Namespace = "ns1"
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace("ns1").
+		WithName("svc1").
+		WithUID("svc1").
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1951,7 +1994,11 @@ func setupRetryTest(t *testing.T, maxRetries int, svcNames ...string) (
 	var svcObjects []runtime.Object
 	for _, name := range svcNames {
 		cloud.localServiceNameToServiceInfoMap.Store("default/"+name, &serviceInfo{lbName: "lb1"})
-		svc := getTestService(name, v1.ProtocolTCP, nil, false)
+		svc := fixture.NewFixture().Kubernetes().Service().
+			WithNamespace(metav1.NamespaceDefault).
+			WithName(name).
+			WithUID(types.UID(name)).
+			Build()
 		svcObjects = append(svcObjects, &svc)
 	}
 	cloud.LoadBalancerBackendPoolUpdateMaxRetries = ptr.To(maxRetries)
@@ -2023,8 +2070,12 @@ func TestLoadBalancerBackendPoolUpdaterServiceRecreation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud, recorder, mockBP, svcStore := setupRetryTest(t, 3)
-			originalSvc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			originalSvc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+			originalSvc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				Build()
 			if err := svcStore.Update(&originalSvc); err != nil {
 				t.Fatal(err)
 			}
@@ -2152,9 +2203,12 @@ func TestLoadBalancerBackendPoolUpdaterServiceRecreatedDuringARM(t *testing.T) {
 				func(_ context.Context, _ string, _ string, _ string, _ armnetwork.BackendAddressPool) (*armnetwork.BackendAddressPool, error) {
 					// Simulate the informer observing a recreated Service after groupOperations
 					// has accepted the original UID, but before CreateOrUpdate returns.
-					recreatedSvc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-					recreatedSvc.UID = "recreated-service-uid"
-					recreatedSvc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+					recreatedSvc := fixture.NewFixture().Kubernetes().Service().
+						WithNamespace(metav1.NamespaceDefault).
+						WithName("svc1").
+						WithUID("recreated-service-uid").
+						WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+						Build()
 					if err := svcStore.Update(&recreatedSvc); err != nil {
 						t.Fatal(err)
 					}
@@ -2237,8 +2291,11 @@ func TestLoadBalancerBackendPoolUpdaterNotifyFiltersServiceUIDs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud, recorder, _, svcStore := setupRetryTest(t, 3)
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			svc.UID = "current-service-uid"
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("current-service-uid").
+				Build()
 			if tc.serviceDeleting {
 				now := metav1.Now()
 				svc.DeletionTimestamp = &now
@@ -3033,8 +3090,12 @@ func TestLoadBalancerBackendPoolUpdaterRetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud, recorder, mockBP, svcStore := setupRetryTest(t, 3)
-			localSvc := getTestService("svc1", v1.ProtocolTCP, nil, false)
-			localSvc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+			localSvc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+				Build()
 			if err := svcStore.Update(&localSvc); err != nil {
 				t.Fatal(err)
 			}

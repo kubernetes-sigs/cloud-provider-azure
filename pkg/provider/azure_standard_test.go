@@ -37,6 +37,7 @@ import (
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/availabilitysetclient/mock_availabilitysetclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient/mock_interfaceclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachineclient/mock_virtualmachineclient"
@@ -857,21 +858,18 @@ func TestGetIPConfigByIPFamily(t *testing.T) {
 func TestGetBackendPoolName(t *testing.T) {
 	testcases := []struct {
 		name             string
-		service          v1.Service
 		clusterName      string
 		expectedPoolName string
 		isIPv6           bool
 	}{
 		{
 			name:             "GetBackendPoolName should return <clusterName>-IPv6",
-			service:          getTestService("test1", v1.ProtocolTCP, nil, true, 80),
 			clusterName:      "azure",
 			expectedPoolName: "azure-IPv6",
 			isIPv6:           true,
 		},
 		{
 			name:             "GetBackendPoolName should return <clusterName>",
-			service:          getTestService("test1", v1.ProtocolTCP, nil, false, 80),
 			clusterName:      "azure",
 			expectedPoolName: "azure",
 			isIPv6:           false,
@@ -886,13 +884,11 @@ func TestGetBackendPoolName(t *testing.T) {
 func TestGetBackendPoolNames(t *testing.T) {
 	testcases := []struct {
 		name              string
-		service           v1.Service
 		clusterName       string
 		expectedPoolNames map[bool]string
 	}{
 		{
 			name:              "GetBackendPoolNames should return 2 backend pool names",
-			service:           getTestService("test1", v1.ProtocolTCP, nil, true, 80),
 			clusterName:       "azure",
 			expectedPoolNames: map[bool]string{consts.IPVersionIPv4: "azure", consts.IPVersionIPv6: "azure-IPv6"},
 		},
@@ -1631,7 +1627,7 @@ func TestStandardEnsureBackendPoolDeleted(t *testing.T) {
 		vmGetErr         error
 		primaryNICGetErr error
 	}
-	service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	service := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	attachedNIC := nicLookup{name: "k8s-agentpool1-00000000-nic-1", vmName: "k8s-agentpool1-00000000-1", backendPoolIDs: []string{servicePoolID}}
 	nicInServiceAndOutboundPools := attachedNIC
 	nicInServiceAndOutboundPools.backendPoolIDs = []string{servicePoolID, outboundPoolID}
