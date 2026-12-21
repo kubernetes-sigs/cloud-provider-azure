@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.4-1-bookworm@sha256:8875b91998693b21d3b844ef88aec8439c5a20c082f192d3166fbb45e3b357d3
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-bookworm@sha256:6a55dabb99c5a10028bb56f71fcb3e3d02f17117698351c85f66889d2306230e
 
 WORKDIR /go/src/sigs.k8s.io/cloud-provider-azure
 
