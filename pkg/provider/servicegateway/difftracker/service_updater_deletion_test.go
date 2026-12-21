@@ -69,7 +69,7 @@ func publicIPTestFactory(ctrl *gomock.Controller) (*mock_azclient.MockClientFact
 	f.EXPECT().GetPublicIPAddressClient().Return(pip).AnyTimes()
 	sgw.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	lb.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).Return(nil, notFoundError()).AnyTimes()
-	lb.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	lb.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(successfulLBWrite).AnyTimes()
 	lb.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	return f, pip
 }
@@ -175,7 +175,8 @@ func TestServiceUpdaterDeleteInboundService_FinalizerFailureRetries(t *testing.T
 
 func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 	const address = "20.0.0.7"
-	for _, scenario := range []string{"recorded", "restarted", "superseded deletion", "withdrawal failure", "unreadable LB", "replacement Service"} {
+	for _, scenario := range []string{"recorded", "restarted", "failed LB", "pending repair", "detached after repair", "absent after repair", "changed address", "changed frontend",
+		"absent LB after attachment attempt", "superseded deletion", "withdrawal failure", "unreadable LB", "replacement Service", "expanded IPv6 ingress"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			m := newOutboundMocks(ctrl)
@@ -186,6 +187,12 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 			svc.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[false]: "rejected-choice"}
 			svc.Spec.Type = v1.ServiceTypeClusterIP
 			svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: address}, {IP: "2001:db8::1"}, {Hostname: "keep"}}
+			if scenario == "expanded IPv6 ingress" {
+				svc.Status.LoadBalancer.Ingress[0].IP = "2001:0DB8:0:0:0:0:0:AB"
+			}
+			if scenario == "absent LB after attachment attempt" {
+				svc.Status.LoadBalancer.Ingress = svc.Status.LoadBalancer.Ingress[2:]
+			}
 			if scenario == "replacement Service" {
 				svc.UID = "uid-2"
 			}
@@ -196,12 +203,38 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 			op.Config.Namespace, op.Config.Name = svc.Namespace, svc.Name
 			id := publicIPAddressID("sub", "other", "mine")
 			switch scenario {
-			case "restarted", "superseded deletion":
-				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(servingLB(t, name, id, dt.config), nil)
+			case "expanded IPv6 ingress":
+				op.publicIP = &publicIPBinding{id: id, address: "2001:db8::ab"}
+			case "absent after repair":
+				op.publicIP = &publicIPBinding{id: id, address: address, pendingAddress: address}
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError())
+			case "absent LB after attachment attempt":
+				op.publicIP = &publicIPBinding{id: id, pendingAddress: address}
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError())
+			case "changed frontend":
+				op.publicIP = &publicIPBinding{id: id, pendingAddress: address}
+				other := servingLB(t, name, managedPublicIPID(PublicIPName(name), dt.config), dt.config)
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(other, nil)
+			case "restarted", "failed LB", "pending repair", "detached after repair", "changed address", "superseded deletion":
+				lb := servingLB(t, name, id, dt.config)
+				if scenario == "pending repair" || scenario == "changed address" {
+					op.publicIP = &publicIPBinding{id: id, pendingAddress: address}
+				}
+				if scenario == "failed LB" || scenario == "pending repair" || scenario == "detached after repair" {
+					lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+				}
+				lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(lb, nil)
 				pip := userPIP("mine", address)
+				if scenario == "changed address" {
+					pip.Properties.IPAddress = ptr.To("20.0.0.8")
+				}
 				pip.ID = ptr.To(id)
 				pip.Tags = map[string]*string{consts.ServiceTagKey: ptr.To("default/svc"), consts.ClusterNameKey: ptr.To("cluster")}
-				attachTestPublicIP(pip, name, dt.config)
+				if scenario == "detached after repair" {
+					op.publicIP = &publicIPBinding{id: id, address: address, pendingAddress: address}
+				} else {
+					attachTestPublicIP(pip, name, dt.config)
+				}
 				m.pip.EXPECT().Get(gomock.Any(), "other", "mine", nil).DoAndReturn(
 					func(context.Context, string, string, *string) (*armnetwork.PublicIPAddress, error) {
 						if scenario == "superseded deletion" {
@@ -221,7 +254,8 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 					return true, nil, errors.New("apiserver unavailable")
 				})
 			}
-			retry := scenario == "withdrawal failure" || scenario == "unreadable LB" || scenario == "superseded deletion"
+			retry := scenario == "withdrawal failure" || scenario == "unreadable LB" || scenario == "superseded deletion" ||
+				scenario == "changed address" || scenario == "changed frontend"
 			if !retry {
 				lbs.EXPECT().Delete(gomock.Any(), "rg", name).Return(nil)
 				m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(2)
@@ -241,9 +275,131 @@ func TestServiceUpdaterDeleteInboundService_ReferencedPublicIP(t *testing.T) {
 			if retry || scenario == "replacement Service" {
 				assert.Equal(t, svc.Status.LoadBalancer, after.Status.LoadBalancer)
 				assert.True(t, hasServiceGatewayFinalizer(after))
+			} else if scenario == "absent LB after attachment attempt" {
+				assert.Equal(t, svc.Status.LoadBalancer, after.Status.LoadBalancer)
+				assert.False(t, hasServiceGatewayFinalizer(after))
 			} else {
 				assert.Equal(t, svc.Status.LoadBalancer.Ingress[1:], after.Status.LoadBalancer.Ingress)
 				assert.False(t, hasServiceGatewayFinalizer(after))
+			}
+		})
+	}
+}
+
+func TestServiceUpdaterDeleteInboundService_UnverifiedFailedLB(t *testing.T) {
+	for _, scenario := range []string{"wrong name", "wrong ID", "missing frontend", "superseded deletion", "detached allocation"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+			m.factory.EXPECT().GetLoadBalancerClient().Return(lbs)
+			svc := deletionTestService()
+			name := ServiceName(svc)
+			dt := deletionTestDiffTracker(fake.NewSimpleClientset(svc), m.factory)
+			lb := servingLB(t, name, managedPublicIPID(PublicIPName(name), dt.config), dt.config)
+			lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+			if scenario == "detached allocation" {
+				dt.pendingServiceOps[name].publicIP = &publicIPBinding{id: managedPublicIPID(PublicIPName(name), dt.config), pendingAddress: "203.0.113.7"}
+				lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+			}
+			lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).DoAndReturn(
+				func(context.Context, string, string, *string) (*armnetwork.LoadBalancer, error) {
+					switch scenario {
+					case "wrong name":
+						lb.Name = ptr.To("different-lb")
+					case "wrong ID":
+						lb.ID = ptr.To(*lb.ID + "-other")
+					case "missing frontend":
+						lb.Properties.FrontendIPConfigurations = nil
+					case "superseded deletion":
+						dt.mu.Lock()
+						dt.pendingServiceOps[name] = &ServiceOperationState{ServiceName: name, State: StateDeletionInProgress}
+						dt.mu.Unlock()
+					}
+					return lb, nil
+				})
+			got := &outboundCompletion{}
+			outboundUpdater(dt, got).deleteInboundService(name, "failed")
+			called, success, err := got.result()
+			assert.True(t, called)
+			assert.False(t, success)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestServiceUpdaterDeleteInboundService_DetachedReference(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry bool
+	}{
+		{name: "never attached"},
+		{name: "same name different UID"},
+		{name: "ingress absent only from cache", retry: true},
+		{name: "Service read failed", retry: true},
+		{name: "settled LB", retry: true},
+		{name: "updating LB", retry: true},
+		{name: "foreign attachment", retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := deletionTestService()
+			name := ServiceName(svc)
+			svc.Spec.Type = v1.ServiceTypeClusterIP
+			svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{Hostname: "keep"}}
+			cached := svc.DeepCopy()
+			if tc.name == "same name different UID" {
+				svc.UID = "uid-2"
+			}
+			if tc.name == "ingress absent only from cache" || tc.name == "same name different UID" {
+				svc.Status.LoadBalancer.Ingress = append(svc.Status.LoadBalancer.Ingress, v1.LoadBalancerIngress{IP: "20.0.0.7"})
+			}
+			kube := fake.NewSimpleClientset(svc)
+			ctrl := gomock.NewController(t)
+			m := newOutboundMocks(ctrl)
+			lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+			m.factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+			dt := deletionTestDiffTracker(kube, m.factory)
+			op := dt.pendingServiceOps[name]
+			op.Config.Namespace, op.Config.Name = svc.Namespace, svc.Name
+			pip := userPIP("mine", "20.0.0.7")
+			pip.ID = ptr.To(publicIPAddressID("sub", "other", "mine"))
+			lb := servingLB(t, name, *pip.ID, dt.config)
+			lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+			switch tc.name {
+			case "ingress absent only from cache":
+				dt.serviceLister = serviceListerWith(t, cached)
+			case "Service read failed":
+				op.Config.Namespace, op.Config.Name = "", ""
+				kube.PrependReactor("list", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("apiserver unavailable")
+				})
+			case "settled LB":
+				lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			case "updating LB":
+				lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
+			case "foreign attachment":
+				attachTestPublicIP(pip, "someone-else-lb", dt.config)
+			}
+			lbs.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(lb, nil)
+			if tc.name != "updating LB" {
+				m.pip.EXPECT().Get(gomock.Any(), "other", "mine", nil).Return(pip, nil)
+			}
+			if !tc.retry {
+				m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(2)
+				lbs.EXPECT().Delete(gomock.Any(), "rg", name).Return(nil)
+			}
+			worker := deletionTestUpdater(dt, dt.OnServiceCreationComplete)
+			worker.deleteInboundService(name, "detached")
+			assert.Equal(t, tc.retry, dt.IsServiceTracked(name))
+			assert.Zero(t, statusWrites(kube))
+			after, err := kube.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
+			if assert.NoError(t, err) {
+				assert.Equal(t, svc.Status.LoadBalancer, after.Status.LoadBalancer)
+				assert.Equal(t, tc.retry || svc.UID != cached.UID, hasServiceGatewayFinalizer(after))
+			}
+			if tc.retry {
+				assert.Nil(t, op.publicIP)
+				assert.False(t, op.NextRetryAt.IsZero())
 			}
 		})
 	}
@@ -351,6 +507,13 @@ func TestServiceUpdaterDeleteInboundService_WithdrawsDeletedPublicIPAddress(t *t
 			wantWrites:  1,
 		},
 		{
+			name:        "withdraws equivalent IPv6 spellings before deleting the managed IP",
+			svc:         service("uid-1", false, append([]v1.LoadBalancerIngress{{IP: "2001:db8::ab"}, {IP: "2001:DB8::AB"}}, kept...)...),
+			pipAddress:  "2001:0db8:0000:0000:0000:0000:0000:00ab",
+			wantIngress: kept,
+			wantWrites:  1,
+		},
+		{
 			name:        "leaves an unrelated address alone",
 			svc:         service("uid-1", false, v1.LoadBalancerIngress{IP: "20.9.9.9"}),
 			pipAddress:  deletedIP,
@@ -440,10 +603,8 @@ func TestServiceUpdaterDeleteInboundService_WithdrawsDeletedPublicIPAddress(t *t
 	}
 }
 
-// TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures pins the failure handling around
-// that withdrawal. Only the Public IP records the address, so the deletion keeps the Public IP until
-// the address is withdrawn: a failure before then fails the attempt, and the retry reads the address
-// again. Each attempt is one run of the deletion, as the engine retries it.
+// Each attempt is one run of the deletion. A retry must re-read the Public IP and
+// must not release it while the Service still advertises its confirmed address.
 func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T) {
 	const deletedIP = "20.1.2.3"
 	serviceName := inboundServiceName("uid-1")
@@ -452,6 +613,7 @@ func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T
 	type attempt struct {
 		getErr      error // reading the Public IP fails
 		pipGone     bool  // the Public IP reads as already deleted
+		noAddress   bool  // an owned IP read omits the address
 		lookupFails bool  // reading the Service fails
 		writeFails  bool  // writing the Service status fails
 		deleted     bool  // the Public IP delete is called
@@ -460,10 +622,16 @@ func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T
 		wantIngress []v1.LoadBalancerIngress
 	}
 	retried := attempt{deleted: true, wantSuccess: true}
+	incompleteRetry := []attempt{
+		{writeFails: true, wantIngress: advertised},
+		{noAddress: true, wantIngress: advertised},
+		retried,
+	}
 
 	for _, tc := range []struct {
-		name     string
-		attempts []attempt
+		name      string
+		confirmed string
+		attempts  []attempt
 	}{
 		{
 			name:     "a failed Public IP read keeps the Public IP for the retry",
@@ -483,6 +651,20 @@ func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T
 		{
 			name:     "a failed status write keeps the Public IP for the retry",
 			attempts: []attempt{{writeFails: true, wantIngress: advertised}, retried},
+		},
+		{
+			name:      "an incomplete read cannot bypass a failed withdrawal",
+			confirmed: deletedIP,
+			attempts:  incompleteRetry,
+		},
+		{
+			name:     "remember a published address first verified during cleanup",
+			attempts: incompleteRetry,
+		},
+		{
+			name:      "remember a newer address matched by both Azure and the Service",
+			confirmed: "20.1.2.4",
+			attempts:  incompleteRetry,
 		},
 		{
 			name:     "retry a throttled Public IP delete",
@@ -527,8 +709,14 @@ func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T
 
 			f, pip := publicIPTestFactory(ctrl)
 			dt := deletionTestDiffTracker(kube, f)
-			dt.pendingServiceOps[serviceName].Config.Namespace = "default"
-			dt.pendingServiceOps[serviceName].Config.Name = "svc"
+			op := dt.pendingServiceOps[serviceName]
+			op.Config.Namespace, op.Config.Name = svc.Namespace, svc.Name
+			if tc.confirmed != "" {
+				op.publicIP = &publicIPBinding{id: managedPublicIPID(PublicIPName(serviceName), dt.config), address: tc.confirmed}
+				cached := svc.DeepCopy()
+				cached.Status.LoadBalancer.Ingress = nil
+				dt.serviceLister = serviceListerWith(t, cached)
+			}
 			var reportedSuccess *bool
 			su := deletionTestUpdater(dt, func(uid string, ok bool, err error) {
 				reportedSuccess = &ok
@@ -542,7 +730,11 @@ func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T
 				case a.pipGone:
 					pip.EXPECT().Get(gomock.Any(), "rg", PublicIPName(serviceName), nil).Return(nil, notFoundError())
 				default:
-					pip.EXPECT().Get(gomock.Any(), "rg", PublicIPName(serviceName), nil).Return(publicIPWithAddress(deletedIP), nil)
+					currentIP := publicIPWithAddress(deletedIP)
+					if a.noAddress {
+						currentIP.Properties.IPAddress = nil
+					}
+					pip.EXPECT().Get(gomock.Any(), "rg", PublicIPName(serviceName), nil).Return(currentIP, nil)
 				}
 				if a.deleted {
 					pip.EXPECT().Delete(gomock.Any(), "rg", PublicIPName(serviceName)).Return(a.deleteErr)
@@ -552,6 +744,9 @@ func TestServiceUpdaterDeleteInboundService_PublicIPAddressFailures(t *testing.T
 				su.deleteInboundService(serviceName, "corr-1")
 
 				current = attempt{}
+				if !a.wantSuccess {
+					assert.False(t, op.NextRetryAt.IsZero())
+				}
 				if assert.NotNil(t, reportedSuccess, "attempt %d: onComplete must be called", i+1) {
 					assert.Equal(t, a.wantSuccess, *reportedSuccess, "attempt %d: deletion outcome", i+1)
 				}
@@ -612,7 +807,7 @@ func TestDeleteDuringCreate_WithdrawsAddressPublishedByTheCreate(t *testing.T) {
 			var livePIP *armnetwork.PublicIPAddress
 			var advertisedAtRead, advertisedAtDelete []v1.LoadBalancerIngress
 			pip.EXPECT().CreateOrUpdate(gomock.Any(), "rg", PublicIPName(serviceName), gomock.Any()).DoAndReturn(
-				func(ctx context.Context, _, _ string, _ armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+				func(ctx context.Context, _, _ string, created armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
 					address := recreatedIP
 					if creates.Add(1) == 1 {
 						close(createStarted)
@@ -623,11 +818,13 @@ func TestDeleteDuringCreate_WithdrawsAddressPublishedByTheCreate(t *testing.T) {
 						}
 						address = firstIP
 					}
-					created := publicIPWithAddress(address)
+					created.Etag = ptr.To(`W/"pip-version"`)
+					created.Properties.IPAddress = ptr.To(address)
+					created.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
 					mu.Lock()
-					livePIP = created
+					livePIP = &created
 					mu.Unlock()
-					return created, nil
+					return &created, nil
 				}).AnyTimes()
 			pip.EXPECT().Get(gomock.Any(), "rg", PublicIPName(serviceName), nil).DoAndReturn(
 				func(context.Context, string, string, *string) (*armnetwork.PublicIPAddress, error) {

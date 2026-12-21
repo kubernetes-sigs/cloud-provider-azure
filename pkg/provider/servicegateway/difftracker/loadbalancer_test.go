@@ -164,6 +164,13 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 		reason string
 	}{
 		{
+			name: "frontend port exceeds Azure limit",
+			mutate: func(svc *v1.Service) {
+				svc.Spec.Ports[0].Port = 65535
+			},
+			reason: "InvalidFrontendPort",
+		},
+		{
 			name: "named targetPort",
 			mutate: func(svc *v1.Service) {
 				svc.Spec.Ports[0].TargetPort = intstr.FromString("http")

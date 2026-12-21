@@ -390,6 +390,25 @@ func TestDeleteInboundService(t *testing.T) {
 		assert.False(t, dt.IsServiceTracked("service-uid-lb"))
 	})
 
+	t.Run("a finalizer alone cannot start cleanup for an untracked UID", func(t *testing.T) {
+		dt := newTestDiffTracker()
+		svc := newService("service-uid")
+		svc.Finalizers = []string{ServiceGatewayServiceCleanupFinalizer}
+		assert.NoError(t, dt.DeleteInboundService(svc))
+		assert.Empty(t, dt.pendingServiceOps)
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+	})
+
+	t.Run("the Kubernetes finalizer alone only releases the reservation", func(t *testing.T) {
+		dt := newTestDiffTracker()
+		svc := newService("service-uid")
+		svc.Finalizers = []string{"service.kubernetes.io/load-balancer-cleanup"}
+		dt.K8sResources.Services.Insert(ServiceName(svc))
+		assert.NoError(t, dt.DeleteInboundService(svc))
+		assert.False(t, dt.IsServiceTracked(ServiceName(svc)))
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+	})
+
 	t.Run("rejects a missing service identity", func(t *testing.T) {
 		dt := newTestDiffTracker()
 
@@ -1217,6 +1236,44 @@ func TestEngineOnServiceCreationComplete_UpdateFailureKeepsState(t *testing.T) {
 	assert.Equal(t, StateUpdateInProgress, opState.State, "state must remain StateUpdateInProgress for retry")
 	assert.Equal(t, 1, opState.RetryCount, "retry count incremented")
 	assert.Nil(t, opState.InFlightConfig, "InFlightConfig cleared on failure")
+}
+
+func TestEngineOnServiceCreationComplete_RetainsOnlyDispatchedLBChanges(t *testing.T) {
+	const name = "svc-lb"
+	applied := NewInboundServiceConfig(name, makeInboundConfig(80))
+	metadata := NewInboundServiceConfig(name, makeInboundConfig(80))
+	label := "new"
+	metadata.InboundConfig.DNSLabel = &label
+	ports := NewInboundServiceConfig(name, makeInboundConfig(80))
+	ports.InboundConfig.FrontendPorts[0].Port = 81
+
+	for _, tc := range []struct {
+		name       string
+		dispatched ServiceConfig
+		desired    ServiceConfig
+		retain     bool
+	}{
+		{"port edit during IP update", metadata, ports, false},
+		{"revert during LB update", ports, applied, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt := newTestDiffTracker()
+			op := &ServiceOperationState{
+				ServiceName: name, State: StateUpdateInProgress, Config: tc.desired,
+				InFlightConfig: &tc.dispatched, LastAppliedConfig: &applied,
+			}
+			dt.pendingServiceOps[name] = op
+			dt.OnServiceCreationComplete(name, false, context.DeadlineExceeded)
+
+			if tc.retain {
+				assert.Equal(t, applied.InboundConfig.BackendPorts, op.RetainedBackendPorts)
+			} else {
+				assert.Empty(t, op.RetainedBackendPorts)
+			}
+			assert.Same(t, tc.desired.InboundConfig, op.Config.InboundConfig)
+			assert.Same(t, &applied, op.LastAppliedConfig)
+		})
+	}
 }
 
 // TestEngineOnServiceCreationComplete_UpdateSuccessPersistsConfig verifies that on

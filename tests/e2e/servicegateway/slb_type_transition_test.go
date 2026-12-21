@@ -18,10 +18,12 @@ package servicegateway
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
+	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -29,8 +31,14 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/watch"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
+	watchtools "k8s.io/client-go/tools/watch"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	"sigs.k8s.io/cloud-provider-azure/tests/e2e/utils"
@@ -313,15 +321,10 @@ var _ = Describe("SLB - Service Type Transition", Label(slbTestLabel), func() {
 		utils.Logf("\n✓ Rapid LoadBalancer→ClusterIP→LoadBalancer toggle preserved all %d endpoints", numPods)
 	})
 
-	It("should withdraw a deleted Public IP's address from a rejected Service whose create raced a LoadBalancer->ClusterIP->LoadBalancer round trip", func() {
-		// A Service that leaves LoadBalancer while its create is still in flight is marked for
-		// deletion, but the create keeps running and publishes its Public IP address when it
-		// finishes. If the Service is back to LoadBalancer by then with a config the provider
-		// rejects, nothing recreates it: the create's completion is routed to the deletion, which
-		// deletes the Public IP. Unless the deletion also withdraws the address, the Service keeps
-		// advertising an address that serves nothing and that Azure can give to another Service.
-		// The fillers keep the provider busy so the targets' creates are still in flight when the
-		// targets flip.
+	It("should withdraw a deleted Public IP's address from a rejected Service whose create raced a LoadBalancer->ClusterIP->LoadBalancer round trip", func(ctx SpecContext) {
+		// A queued create can be canceled even after both finalizers appear. Once Azure has
+		// allocated the IP, the create can outlive the round trip and publish it. The rejected
+		// timeout prevents recreation, so cleanup must withdraw that publication.
 		const (
 			numFillers     = 30
 			numTargets     = 4
@@ -384,148 +387,68 @@ var _ = Describe("SLB - Service Type Transition", Label(slbTestLabel), func() {
 			eventuallyAzureCleanup(cleanupTimeout)
 		}()
 
-		// Poll every second so neither the cleanup finalizer's lifetime nor an address published by a
-		// create is missed.
-		var (
-			mu           sync.Mutex
-			recordFrom   time.Time
-			sawFinalizer = map[string]bool{}
-			hasFinalizer = map[string]bool{}
-			ingressIP    = map[string]string{}
-			publishedIP  = map[string]string{} // first ingress IP listed after recordFrom
-		)
-		pollCtx, stopPolling := context.WithCancel(context.Background())
-		defer stopPolling()
-		client, namespace := cs, ns.Name
-		go func() {
-			defer GinkgoRecover()
-			for {
-				listedAt := time.Now()
-				if list, err := client.CoreV1().Services(namespace).List(pollCtx, metav1.ListOptions{}); err == nil {
-					mu.Lock()
-					for i := range list.Items {
-						svc := &list.Items[i]
-						hasFinalizer[svc.Name] = slices.Contains(svc.Finalizers, serviceGatewayCleanupFinalizer)
-						sawFinalizer[svc.Name] = sawFinalizer[svc.Name] || hasFinalizer[svc.Name]
-						ingressIP[svc.Name] = ""
-						for _, ingress := range svc.Status.LoadBalancer.Ingress {
-							if ingress.IP != "" {
-								ingressIP[svc.Name] = ingress.IP
-								break
-							}
-						}
-						if ingressIP[svc.Name] != "" && publishedIP[svc.Name] == "" && !recordFrom.IsZero() && listedAt.After(recordFrom) {
-							publishedIP[svc.Name] = ingressIP[svc.Name]
-						}
-					}
-					mu.Unlock()
-				}
-				select {
-				case <-pollCtx.Done():
-					return
-				case <-time.After(time.Second):
-				}
-			}
-		}()
-
-		By("Waiting until the service controller has handed every target to the provider")
-		Eventually(func() error {
-			for _, name := range targets {
-				finalizers, err := getServiceFinalizers(cs, ns.Name, name)
-				if err != nil {
-					return err
-				}
-				if !slices.Contains(finalizers, loadBalancerCleanupFinalizer) {
-					return fmt.Errorf("service %s has not been ensured yet", name)
-				}
-			}
-			return nil
-		}, 2*time.Minute, time.Second).Should(Succeed())
-
-		updateTargets := func(mutate func(*v1.Service)) {
-			for _, name := range targets {
-				Eventually(func() error {
-					svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), name, metav1.GetOptions{})
-					if err != nil {
-						return err
-					}
-					mutate(svc)
-					_, err = cs.CoreV1().Services(ns.Name).Update(context.TODO(), svc, metav1.UpdateOptions{})
-					return err
-				}, 30*time.Second, time.Second).Should(Succeed(), "update service %s", name)
-			}
+		By("Transitioning each target after Azure allocates its IP and before ingress publication")
+		published := make([]string, len(targets))
+		var wg sync.WaitGroup
+		for i, name := range targets {
+			wg.Go(func() {
+				defer GinkgoRecover()
+				published[i] = raceInboundCreation(ctx, cs, ns.Name, name, uids[name], settleTimeout)
+			})
 		}
+		wg.Wait()
 
-		By("Annotating the targets with an idle timeout the provider rejects")
-		updateTargets(func(svc *v1.Service) {
-			if svc.Annotations == nil {
-				svc.Annotations = map[string]string{}
+		By("Waiting for every filler to be provisioned")
+		services := cs.CoreV1().Services(ns.Name)
+		Eventually(ctx, func() error {
+			list, err := services.List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return err
 			}
-			svc.Annotations[consts.ServiceAnnotationLoadBalancerIdleTimeout] = "abc"
-		})
-
-		By("Transitioning the targets from LoadBalancer to ClusterIP")
-		updateTargets(func(svc *v1.Service) {
-			svc.Spec.Type = v1.ServiceTypeClusterIP
-			// LoadBalancer-only fields must be cleared or the API server rejects the update.
-			svc.Spec.ExternalTrafficPolicy = ""
-			svc.Spec.HealthCheckNodePort = 0
-			for i := range svc.Spec.Ports {
-				svc.Spec.Ports[i].NodePort = 0
+			ready := make(map[string]bool)
+			for i := range list.Items {
+				svc := &list.Items[i]
+				if string(svc.UID) == uids[svc.Name] {
+					ready[svc.Name] = slices.ContainsFunc(svc.Status.LoadBalancer.Ingress, func(in v1.LoadBalancerIngress) bool {
+						return in.IP != ""
+					})
+				}
 			}
-		})
-
-		By("Waiting for the service controller to hand every target's deletion to the provider")
-		for _, name := range targets {
-			Expect(utils.WaitForServiceNormalEventAfter(cs, ns.Name, name, "DeletedLoadBalancer", "", time.Time{})).To(Succeed(),
-				"the service controller should have deleted the load balancer of %s", name)
-		}
-
-		By("Transitioning the targets back to LoadBalancer")
-		updateTargets(func(svc *v1.Service) {
-			svc.Spec.Type = v1.ServiceTypeLoadBalancer
-		})
-		// The API server cleared the targets' ingress on the ClusterIP transition, so an address
-		// listed from now on was published by a create that outlived it.
-		mu.Lock()
-		recordFrom = time.Now()
-		mu.Unlock()
-
-		By("Waiting for every filler to be provisioned and every target's deletion to finish")
-		Eventually(func() error {
-			mu.Lock()
-			defer mu.Unlock()
 			for _, name := range fillers {
-				if ingressIP[name] == "" {
+				if !ready[name] {
 					return fmt.Errorf("filler %s has no ingress IP yet", name)
-				}
-			}
-			for _, name := range targets {
-				if !sawFinalizer[name] || hasFinalizer[name] {
-					return fmt.Errorf("target %s has not been both provisioned and deleted yet", name)
 				}
 			}
 			return nil
 		}, settleTimeout, defaultPollInterval).Should(Succeed())
 
 		By("Verifying no target advertises an address that its own Public IP does not back")
-		mu.Lock()
-		published := maps.Clone(publishedIP)
-		mu.Unlock()
+		out, err := runAz("network", "public-ip", "list", "--resource-group", resourceGroupName, "--output", "json")
+		Expect(err).NotTo(HaveOccurred())
+		var pips []AzurePublicIP
+		Expect(json.Unmarshal(out, &pips)).To(Succeed())
+		Expect(pips).NotTo(BeNil(), "expected an Azure Public IP list")
+		byName := make(map[string]string, len(pips))
+		for _, pip := range pips {
+			byName[strings.ToLower(pip.Name)] = pip.IPAddress
+		}
 		var stale []string
 		raced := 0
-		for _, name := range targets {
-			backing, err := getServicePublicIPAddress(uids[name])
+		for i, name := range targets {
+			backing, exists := byName[inboundServiceName(uids[name])+"-pip"]
+			svc, err := services.Get(ctx, name, metav1.GetOptions{})
 			Expect(err).NotTo(HaveOccurred())
-			svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), name, metav1.GetOptions{})
-			Expect(err).NotTo(HaveOccurred())
+			Expect(string(svc.UID)).To(Equal(uids[name]))
+			Expect(svc.Spec.Type).To(Equal(v1.ServiceTypeLoadBalancer))
+			Expect(svc.Annotations[consts.ServiceAnnotationLoadBalancerIdleTimeout]).To(Equal("abc"))
+			Expect(svc.Finalizers).NotTo(ContainElement(serviceGatewayCleanupFinalizer))
 			for _, ingress := range svc.Status.LoadBalancer.Ingress {
-				if ingress.IP != "" && ingress.IP != backing {
+				if ingress.IP != "" && !ipEqual(ingress.IP, backing) {
 					stale = append(stale, fmt.Sprintf("%s advertises %s, its Public IP has %q", name, ingress.IP, backing))
 				}
 			}
-			if published[name] != "" && backing == "" {
-				utils.Logf("Target %s published %s after the round trip, then its Public IP was deleted", name, published[name])
+			if published[i] != "" && !exists {
+				utils.Logf("Target %s published %s after the round trip, then its Public IP was deleted", name, published[i])
 				raced++
 			}
 		}
@@ -585,4 +508,190 @@ func getServiceFinalizers(cs clientset.Interface, namespace, name string) ([]str
 		return nil, err
 	}
 	return svc.Finalizers, nil
+}
+
+func raceInboundCreation(ctx context.Context, cs clientset.Interface, namespace, name, uid string, timeout time.Duration) string {
+	services := cs.CoreV1().Services(namespace)
+	get := func() (*v1.Service, error) {
+		svc, err := services.Get(ctx, name, metav1.GetOptions{})
+		if err == nil && string(svc.UID) != uid {
+			return nil, StopTrying("target " + name + " was replaced")
+		}
+		return svc, err
+	}
+	pipName := inboundServiceName(uid) + "-pip"
+	var allocated string
+	Eventually(ctx, func() error {
+		svc, err := get()
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(svc.Finalizers, serviceGatewayCleanupFinalizer) ||
+			!slices.Contains(svc.Finalizers, loadBalancerCleanupFinalizer) {
+			return fmt.Errorf("target %s has not started provisioning", name)
+		}
+		pip, err := getAzurePublicIP(pipName)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(pip.Name, pipName) || pip.IPAddress == "" {
+			return fmt.Errorf("waiting for allocation of %s", pipName)
+		}
+		allocated = pip.IPAddress
+		return nil
+	}, timeout, time.Second).Should(Succeed(), "allocate Public IP for %s", name)
+
+	update := func(mutate func(*v1.Service)) *v1.Service {
+		var updated *v1.Service
+		Eventually(ctx, func() error {
+			svc, err := get()
+			if err != nil {
+				return err
+			}
+			mutate(svc)
+			updated, err = services.Update(ctx, svc, metav1.UpdateOptions{})
+			return err
+		}, 30*time.Second, 250*time.Millisecond).Should(Succeed(), "update service %s", name)
+		return updated
+	}
+
+	// Recheck ingress on conflict: publication can win before the ClusterIP update.
+	var beforePublication bool
+	update(func(svc *v1.Service) {
+		beforePublication = len(svc.Status.LoadBalancer.Ingress) == 0
+		if svc.Annotations == nil {
+			svc.Annotations = map[string]string{}
+		}
+		svc.Annotations[consts.ServiceAnnotationLoadBalancerIdleTimeout] = "abc"
+		svc.Spec.Type = v1.ServiceTypeClusterIP
+		svc.Spec.ExternalTrafficPolicy = ""
+		svc.Spec.HealthCheckNodePort = 0
+		for i := range svc.Spec.Ports {
+			svc.Spec.Ports[i].NodePort = 0
+		}
+	})
+
+	Eventually(ctx, func() (bool, error) {
+		events, err := cs.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{
+			FieldSelector: fields.OneTermEqualSelector("involvedObject.uid", uid).String(),
+		})
+		if err != nil {
+			return false, err
+		}
+		return slices.ContainsFunc(events.Items, func(e v1.Event) bool {
+			return e.InvolvedObject.Kind == "Service" && string(e.InvolvedObject.UID) == uid &&
+				e.Type == v1.EventTypeNormal && e.Reason == "DeletedLoadBalancer"
+		}), nil
+	}, 2*time.Minute, 250*time.Millisecond).Should(BeTrue(), "controller should delete the load balancer for %s", name)
+
+	back := update(func(svc *v1.Service) {
+		svc.Spec.Type = v1.ServiceTypeLoadBalancer
+	})
+	watchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ip, err := watchRoundTripIngress(watchCtx, cs, back, allocated)
+	Expect(err).NotTo(HaveOccurred(), "watch target %s through cleanup", name)
+	if !beforePublication {
+		return ""
+	}
+	return ip
+}
+
+// Replay every change after the return to LoadBalancer. A poll can miss an IP published
+// and withdrawn between two reads, and an earlier publication is not evidence of this race.
+func watchRoundTripIngress(ctx context.Context, cs clientset.Interface, back *v1.Service, allocated string) (string, error) {
+	if !slices.Contains(back.Finalizers, serviceGatewayCleanupFinalizer) {
+		return "", nil
+	}
+	client := &cache.ListWatch{
+		WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", back.Name).String()
+			return cs.CoreV1().Services(back.Namespace).Watch(ctx, opts)
+		},
+	}
+	emptyOnReturn := len(back.Status.LoadBalancer.Ingress) == 0
+	var published string
+	_, err := watchtools.Until(ctx, back.ResourceVersion, client, func(event watch.Event) (bool, error) {
+		if event.Type == watch.Error {
+			return false, apierrors.FromObject(event.Object)
+		}
+		svc, ok := event.Object.(*v1.Service)
+		if !ok || event.Type == watch.Deleted || svc.UID != back.UID {
+			return false, fmt.Errorf("target %s was deleted or replaced", back.Name)
+		}
+		if svc.Spec.Type != v1.ServiceTypeLoadBalancer {
+			return false, fmt.Errorf("target %s left LoadBalancer during cleanup", back.Name)
+		}
+		if emptyOnReturn && slices.ContainsFunc(svc.Status.LoadBalancer.Ingress, func(in v1.LoadBalancerIngress) bool {
+			return ipEqual(in.IP, allocated)
+		}) {
+			published = allocated
+		}
+		return !slices.Contains(svc.Finalizers, serviceGatewayCleanupFinalizer), nil
+	})
+	return published, err
+}
+
+func TestWatchRoundTripIngress(t *testing.T) {
+	const ip = "203.0.113.10"
+	for _, tc := range []struct {
+		name      string
+		initial   string
+		published string
+		replaced  bool
+		want      string
+	}{
+		{name: "brief publication followed by withdrawal", published: ip, want: ip},
+		{name: "already published on return", initial: ip, published: ip},
+		{name: "wrong address", published: "203.0.113.11"},
+		{name: "cleanup without publication"},
+		{name: "replacement cannot satisfy the race", published: ip, replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			back := &v1.Service{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "test", Name: "target", UID: "original", ResourceVersion: "10",
+				Finalizers: []string{serviceGatewayCleanupFinalizer},
+			}, Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer}}
+			if tc.initial != "" {
+				back.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: tc.initial}}
+			}
+			w := watch.NewRaceFreeFake()
+			if tc.published != "" {
+				svc := back.DeepCopy()
+				svc.ResourceVersion = "11"
+				svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: tc.published}}
+				if tc.replaced {
+					svc.UID = "replacement"
+				}
+				w.Modify(svc)
+			}
+			clean := back.DeepCopy()
+			clean.ResourceVersion = "12"
+			clean.Status.LoadBalancer.Ingress = nil
+			w.Modify(clean)
+			done := clean.DeepCopy()
+			done.ResourceVersion = "13"
+			done.Finalizers = nil
+			w.Modify(done)
+
+			cs := fake.NewSimpleClientset()
+			cs.PrependWatchReactor("services", func(a k8stesting.Action) (bool, watch.Interface, error) {
+				opts := a.(k8stesting.WatchAction).GetWatchRestrictions()
+				if opts.ResourceVersion != back.ResourceVersion || opts.Fields.String() != "metadata.name=target" {
+					t.Errorf("unexpected watch: %+v", opts)
+				}
+				return true, w, nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			got, err := watchRoundTripIngress(ctx, cs, back, ip)
+			g := NewWithT(t)
+			if tc.replaced {
+				g.Expect(err).To(MatchError(ContainSubstring("deleted or replaced")))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
 }

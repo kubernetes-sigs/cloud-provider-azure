@@ -395,7 +395,8 @@ func TestCreateOrUpdateLB_Mock(t *testing.T) {
 			})
 
 		dt := &DiffTracker{networkClientFactory: mockFactory, config: testConfig()}
-		assert.NoError(t, dt.createOrUpdateLB(context.Background(), lb))
+		_, err := dt.createOrUpdateLB(context.Background(), lb)
+		assert.NoError(t, err)
 		assert.Equal(t, lb, sent, "the Load Balancer sent to Azure must be the one the caller built")
 	})
 
@@ -408,12 +409,14 @@ func TestCreateOrUpdateLB_Mock(t *testing.T) {
 		mockLB.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "svc-lb", gomock.Any()).Return(nil, errors.New("boom"))
 
 		dt := &DiffTracker{networkClientFactory: mockFactory, config: testConfig()}
-		assert.Error(t, dt.createOrUpdateLB(context.Background(), lb))
+		_, err := dt.createOrUpdateLB(context.Background(), lb)
+		assert.Error(t, err)
 	})
 
 	t.Run("empty name", func(t *testing.T) {
 		dt := &DiffTracker{config: testConfig()}
-		assert.Error(t, dt.createOrUpdateLB(context.Background(), armnetwork.LoadBalancer{}))
+		_, err := dt.createOrUpdateLB(context.Background(), armnetwork.LoadBalancer{})
+		assert.Error(t, err)
 	})
 }
 

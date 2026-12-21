@@ -303,7 +303,7 @@ func InitializeFromCluster(
 
 	// Recover External IPs for services that were mid-provisioning when CCM crashed.
 	// This handles the case where Azure resources (PIP, LB) were created but CCM crashed
-	// before updateServiceLoadBalancerStatus could patch the K8s Service with the IP.
+	// before updateServiceLoadBalancerStatus could publish the IP on the K8s Service.
 	recoverServiceExternalIPs(ctx, diffTracker, serviceNameToService, bindings)
 
 	// Cleanup any remaining orphaned PIPs (PIPs without an associated LB/NAT).
@@ -1234,34 +1234,59 @@ func (dt *DiffTracker) startupInboundPublicIPs(ctx context.Context, services map
 	}
 
 	bindings := make(map[string]*publicIPBinding)
-	frontends := make(map[string]*arm.ResourceID)
+	frontends := make(map[string]*inboundFrontend)
 	external := make(map[string]*arm.ResourceID)
+	var missingDefaults []string
 	for name, svc := range services {
 		lb := lbs[name]
 		if lb == nil && !dt.NRPResources.LoadBalancers.Has(name) {
 			id := managedPublicIPID(PublicIPName(name), dt.config)
-			pip := byID[strings.ToLower(id)]
-			if pip != nil && (publicIPPrefixID(svc) != "" || pip.Properties != nil && pip.Properties.PublicIPPrefix != nil) {
-				bindings[name] = detachedPublicIPBinding(name, svc.Namespace+"/"+svc.Name, pip, dt.config)
+			selecting := selectedPublicIPName(svc) != "" || selectedLoadBalancerIP(svc) != ""
+			if pip := byID[strings.ToLower(id)]; pip != nil {
+				binding, err := detachedPublicIPBinding(name, svc.Namespace+"/"+svc.Name, pip, dt.config, selecting)
+				if binding != nil || err != nil {
+					bindings[name] = binding
+				}
+			} else if selecting && hasServiceGatewayFinalizer(svc) {
+				// A previous create may have written the default before it appeared in the list.
+				bindings[name] = nil
+				missingDefaults = append(missingDefaults, name)
 			}
 			continue
 		}
 		bindings[name] = nil
-		id, err := inboundFrontend(name, lb, dt.config, nil)
+		frontend, err := observeInboundFrontend(name, lb, dt.config, nil)
 		if err != nil {
-			dt.logger.V(4).Info("Could not verify serving frontend", "service", name, "err", err)
+			dt.logger.V(4).Info("Could not verify inbound frontend", "service", name, "err", err)
 			continue
 		}
-		frontends[name] = id
-		if !isClusterResourceGroup(id, dt.config) {
+		frontends[name] = frontend
+		if id := frontend.ip; !isClusterResourceGroup(id, dt.config) {
 			external[strings.ToLower(id.String())] = id
 		}
 	}
-	if len(external) != 0 {
+	if len(external) != 0 || len(missingDefaults) != 0 {
 		ctx, cancel := context.WithTimeout(ctx, getNRPOperationTimeout())
 		defer cancel()
 		pool := NewWorkerPool(ctx, workerPoolSize)
 		var mu sync.Mutex
+		for _, name := range missingDefaults {
+			pool.Submit(func() error {
+				svc := services[name]
+				binding, err := dt.readDetachedDefault(ctx, name, svc.Namespace+"/"+svc.Name, true)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				if binding == nil {
+					delete(bindings, name)
+				} else {
+					bindings[name] = binding
+				}
+				mu.Unlock()
+				return nil
+			})
+		}
 		for key, id := range external {
 			pool.Submit(func() error {
 				pip, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, id.ResourceGroupName, id.Name, nil)
@@ -1275,13 +1300,13 @@ func (dt *DiffTracker) startupInboundPublicIPs(ctx context.Context, services map
 			})
 		}
 		if err := pool.Wait(); err != nil {
-			dt.logger.V(4).Info("Could not read a referenced Public IP; reconciliation will retry", "err", err)
+			dt.logger.V(4).Info("Could not verify a Public IP; reconciliation will retry", "err", err)
 		}
 	}
-	for name, id := range frontends {
+	for name, frontend := range frontends {
 		svc := services[name]
-		pip := byID[strings.ToLower(id.String())]
-		binding, err := observedPublicIP(name, svc.Namespace+"/"+svc.Name, id, pip, dt.config, true)
+		pip := byID[strings.ToLower(frontend.ip.String())]
+		binding, err := frontend.allocation(name, svc.Namespace+"/"+svc.Name, svc, pip, dt.config)
 		if err != nil {
 			dt.logger.V(4).Info("Could not verify serving Public IP", "service", name, "err", err)
 			continue

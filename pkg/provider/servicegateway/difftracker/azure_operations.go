@@ -58,7 +58,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/retry"
-	servicehelper "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -89,25 +88,41 @@ func (dt *DiffTracker) managedPublicIPForWrite(ctx context.Context, pipName stri
 	if !valid {
 		return nil, fmt.Errorf("createOrUpdateManagedPublicIP: invalid managed Public IP name %q", pipName)
 	}
-	_, kind, _ := serviceIdentity(serviceName)
-	existing, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, dt.config.ResourceGroup, pipName, nil)
-	if err != nil {
-		if exists, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr == nil && !exists {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reading Public IP %q before write: %w", pipName, err)
-	}
-	if existing == nil {
-		return nil, fmt.Errorf("reading Public IP %q before write returned no resource", pipName)
+	existing, err := dt.getClusterPublicIP(ctx, pipName)
+	if err != nil || existing == nil {
+		return nil, err
 	}
 	if !ownsPublicIP(existing) {
 		ownershipErr := fmt.Errorf("public IP %q is not marked as CCM-managed", pipName)
-		if kind == Outbound {
+		if _, kind, _ := serviceIdentity(serviceName); kind == Outbound {
 			return nil, egressRejectedError{ownershipErr}
 		}
 		return nil, ownershipErr
 	}
 	return existing, nil
+}
+
+func (dt *DiffTracker) getClusterPublicIP(ctx context.Context, pipName string) (*armnetwork.PublicIPAddress, error) {
+	existing, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, dt.config.ResourceGroup, pipName, nil)
+	if err != nil {
+		if exists, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr == nil && !exists {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading Public IP %q in the cluster resource group: %w", pipName, err)
+	}
+	if existing == nil {
+		return nil, fmt.Errorf("reading Public IP %q returned no resource", pipName)
+	}
+	return existing, nil
+}
+
+// An LB 404 does not mean the preceding Public IP write failed.
+func (dt *DiffTracker) readDetachedDefault(ctx context.Context, name, owner string, selecting bool) (*publicIPBinding, error) {
+	pip, err := dt.getClusterPublicIP(ctx, PublicIPName(name))
+	if err != nil || pip == nil {
+		return nil, err
+	}
+	return detachedPublicIPBinding(name, owner, pip, dt.config, selecting)
 }
 
 func (dt *DiffTracker) putManagedPublicIP(ctx context.Context, pipName string, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
@@ -187,23 +202,30 @@ func (dt *DiffTracker) getOwnedPublicIP(ctx context.Context, pipName, owner stri
 	return pip, nil
 }
 
-// A nil ID means a confirmed 404, not an incomplete or unsettled LB response.
-func (dt *DiffTracker) readInboundFrontend(ctx context.Context, name string, repair *publicIPBinding) (*arm.ResourceID, *string, error) {
+// Only a confirmed 404 means there is no load balancer.
+func (dt *DiffTracker) getInboundLoadBalancer(ctx context.Context, name string) (*armnetwork.LoadBalancer, error) {
 	lb, err := dt.networkClientFactory.GetLoadBalancerClient().Get(ctx, dt.config.ResourceGroup, name, nil)
 	if err != nil {
 		if found, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr == nil && !found {
-			return nil, nil, nil
+			return nil, nil
 		}
-		return nil, nil, fmt.Errorf("reading load balancer %q: %w", name, err)
+		return nil, fmt.Errorf("reading load balancer %q: %w", name, err)
 	}
-	id, err := inboundFrontend(name, lb, dt.config, repair)
-	if err != nil {
-		return nil, nil, err
+	if lb == nil {
+		return nil, fmt.Errorf("reading load balancer %q returned no resource", name)
 	}
-	return id, lb.Etag, nil
+	return lb, nil
 }
 
-func (dt *DiffTracker) readInboundPublicIP(ctx context.Context, name, owner string, id *arm.ResourceID, attached bool) (*publicIPBinding, error) {
+func (dt *DiffTracker) readInboundFrontend(ctx context.Context, name string, previous *publicIPBinding) (*inboundFrontend, error) {
+	lb, err := dt.getInboundLoadBalancer(ctx, name)
+	if err != nil || lb == nil {
+		return nil, err
+	}
+	return observeInboundFrontend(name, lb, dt.config, previous)
+}
+
+func (dt *DiffTracker) getInboundPublicIP(ctx context.Context, id *arm.ResourceID) (*armnetwork.PublicIPAddress, error) {
 	pip, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, id.ResourceGroupName, id.Name, nil)
 	if err != nil {
 		if found, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr == nil && !found {
@@ -211,23 +233,65 @@ func (dt *DiffTracker) readInboundPublicIP(ctx context.Context, name, owner stri
 		}
 		return nil, fmt.Errorf("reading Public IP %q: %w", id.String(), err)
 	}
-	return observedPublicIP(name, owner, id, pip, dt.config, attached)
+	return pip, nil
+}
+
+func (dt *DiffTracker) readInboundDeletionReference(ctx context.Context, name string, previous *publicIPBinding) (*publicIPBinding, error) {
+	lb, err := dt.getInboundLoadBalancer(ctx, name)
+	if err != nil || lb == nil {
+		return previous, err
+	}
+	if !strings.EqualFold(derefString(lb.Name), name) {
+		return nil, fmt.Errorf("load balancer %q returned an unexpected name", name)
+	}
+	id, err := inboundFrontendIdentity(name, lb, dt.config)
+	if err != nil {
+		return nil, err
+	}
+	if previous != nil && !strings.EqualFold(previous.id, id.String()) {
+		return nil, fmt.Errorf("load balancer %q no longer references the allocated Public IP", name)
+	}
+	if strings.EqualFold(id.String(), managedPublicIPID(PublicIPName(name), dt.config)) {
+		// A pending repair can still carry the previously confirmed ingress.
+		return previous, nil
+	}
+	pip, err := dt.getInboundPublicIP(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	detached := *lb.Properties.ProvisioningState == armnetwork.ProvisioningStateFailed &&
+		pip != nil && pip.Properties != nil && pip.Properties.IPConfiguration == nil
+	binding, err := observedPublicIP(name, "", id, pip, dt.config, !detached)
+	if err != nil {
+		return nil, err
+	}
+	if previous != nil && !previous.matchesAllocation(binding) {
+		return nil, fmt.Errorf("public IP %q changed before withdrawal", id.String())
+	}
+	if detached {
+		// Only an earlier confirmed attachment can identify the ingress to withdraw.
+		binding.address = ""
+		if previous != nil {
+			binding.address = previous.address
+		}
+	}
+	return binding, nil
 }
 
 // createOrUpdateLB creates or updates a load balancer
-func (dt *DiffTracker) createOrUpdateLB(ctx context.Context, lb armnetwork.LoadBalancer) error {
+func (dt *DiffTracker) createOrUpdateLB(ctx context.Context, lb armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
 	lbName := ptr.Deref(lb.Name, "")
 	if lbName == "" {
-		return fmt.Errorf("createOrUpdateLB: load balancer name is empty")
+		return nil, fmt.Errorf("createOrUpdateLB: load balancer name is empty")
 	}
 	dt.logger.V(2).Info("Creating or updating LoadBalancer", "loadBalancer", lbName)
 
-	_, err := dt.networkClientFactory.GetLoadBalancerClient().CreateOrUpdate(ctx, dt.config.ResourceGroup, lbName, lb)
+	result, err := dt.networkClientFactory.GetLoadBalancerClient().CreateOrUpdate(ctx, dt.config.ResourceGroup, lbName, lb)
 	if err != nil {
-		return fmt.Errorf("creating or updating LoadBalancer %q: %w", lbName, err)
+		return nil, fmt.Errorf("creating or updating LoadBalancer %q: %w", lbName, err)
 	}
 
-	return nil
+	return result, nil
 }
 
 // deleteLB deletes a load balancer by its ServiceGateway service name.
@@ -563,7 +627,8 @@ func (dt *DiffTracker) getServiceByUIDViaList(ctx context.Context, uid string) (
 // backfills Service.Status.LoadBalancer.Ingress once the PIP is created, since it would otherwise
 // stay empty.
 //
-// The Service is resolved by UID only. If it changed type while the PIP was provisioning, the
+// Re-read the Service by UID on each attempt so both the no-op check and the versioned status
+// update use the current ingress list. If it changed type while the PIP was provisioning, the
 // apiserver rejects the write (ingress is only allowed on LoadBalancer Services) and the failed
 // operation moves on to the pending delete; a terminating LoadBalancer Service is still stamped.
 func (dt *DiffTracker) updateServiceLoadBalancerStatus(ctx context.Context, serviceName string, ip string) error {
@@ -577,7 +642,7 @@ func (dt *DiffTracker) updateServiceLoadBalancerStatus(ctx context.Context, serv
 	newIsIPv4 := parsedIP.To4() != nil
 
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		svc, err := dt.getServiceBySGWName(ctx, serviceName)
+		svc, err := dt.getServiceBySGWNameUncached(ctx, serviceName)
 		if err != nil {
 			return fmt.Errorf("updateServiceLoadBalancerStatus: failed to get service: %w", err)
 		}
@@ -612,28 +677,34 @@ func (dt *DiffTracker) updateServiceLoadBalancerStatus(ctx context.Context, serv
 			return nil
 		}
 
-		updated := svc.DeepCopy()
-		updated.Status.LoadBalancer.Ingress = desired
-		if _, err := servicehelper.PatchService(dt.kubeClient.CoreV1(), svc, updated); err != nil {
-			return fmt.Errorf("updateServiceLoadBalancerStatus: failed to patch service: %w", err)
-		}
-
-		dt.logger.V(2).Info("Updated Service with LoadBalancer IP", "namespace", svc.Namespace, "service", svc.Name, "ip", ip)
-		return nil
+		svc.Status.LoadBalancer.Ingress = desired
+		return dt.writeServiceIngress(ctx, svc, ip)
 	})
 }
 
-// removeServiceLoadBalancerIngressIP withdraws ip from the Service's status.loadBalancer.ingress,
-// keeping every other entry (another IP family, hostnames). An empty ip is a no-op. A Service that is
-// gone, was replaced by a same-name Service, or is being deleted is left untouched.
+func (dt *DiffTracker) writeServiceIngress(ctx context.Context, svc *v1.Service, ip string) error {
+	if _, err := dt.kubeClient.CoreV1().Services(svc.Namespace).UpdateStatus(ctx, svc, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("updateServiceLoadBalancerStatus: failed to update service status: %w", err)
+	}
+	dt.logger.V(2).Info("Updated Service with LoadBalancer IP", "namespace", svc.Namespace, "service", svc.Name, "ip", ip)
+	return nil
+}
+
+// removeServiceLoadBalancerIngressIP withdraws only ip. On failure it returns the
+// last confirmed address to guard on retry, including a match first seen here.
+// A previously confirmed address can block release, but cannot authorize withdrawal.
+// A Service that is gone, replaced or being deleted is left untouched.
 //
 // The Service is read from the API server, not the informer cache, and written back with its
 // resourceVersion, so a concurrent status write is never overwritten: the conflict re-reads it.
-func (dt *DiffTracker) removeServiceLoadBalancerIngressIP(ctx context.Context, serviceName string, ip string) error {
-	if ip == "" {
-		return nil
+func (dt *DiffTracker) removeServiceLoadBalancerIngressIP(ctx context.Context, serviceName, ip, confirmedIP string) (string, error) {
+	if ip == "" && confirmedIP == "" {
+		return "", nil
 	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	ip = canonicalIP(ip)
+	confirmedIP = canonicalIP(confirmedIP)
+	advertised := confirmedIP
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		svc, err := dt.getServiceBySGWNameUncached(ctx, serviceName)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -647,7 +718,12 @@ func (dt *DiffTracker) removeServiceLoadBalancerIngressIP(ctx context.Context, s
 
 		desired := make([]v1.LoadBalancerIngress, 0, len(svc.Status.LoadBalancer.Ingress))
 		for _, ingress := range svc.Status.LoadBalancer.Ingress {
-			if ingress.IP != ip {
+			address := canonicalIP(ingress.IP)
+			if confirmedIP != "" && address == confirmedIP && address != ip {
+				advertised = confirmedIP
+				return fmt.Errorf("managed Public IP for service %q does not confirm the advertised address %q", serviceName, confirmedIP)
+			}
+			if ip == "" || address != ip {
 				desired = append(desired, ingress)
 			}
 		}
@@ -655,6 +731,7 @@ func (dt *DiffTracker) removeServiceLoadBalancerIngressIP(ctx context.Context, s
 			return nil
 		}
 
+		advertised = ip
 		svc.Status.LoadBalancer.Ingress = desired
 		if _, err := dt.kubeClient.CoreV1().Services(svc.Namespace).UpdateStatus(ctx, svc, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("removeServiceLoadBalancerIngressIP: failed to update service status: %w", err)
@@ -663,6 +740,7 @@ func (dt *DiffTracker) removeServiceLoadBalancerIngressIP(ctx context.Context, s
 		dt.logger.V(2).Info("Withdrew Public IP address from Service status", "namespace", svc.Namespace, "service", svc.Name, "ip", ip)
 		return nil
 	})
+	return advertised, err
 }
 
 // Helper functions to convert DTOs to ARM SDK types

@@ -161,7 +161,8 @@ func (c *InboundConfig) Equals(other *InboundConfig) bool {
 }
 
 func (c *InboundConfig) sameSettings(other *InboundConfig) bool {
-	return c.sameLoadBalancer(other) && maps.Equal(c.PIPTags, other.PIPTags) &&
+	return c.sameLoadBalancer(other) &&
+		(c.PIPTags == nil) == (other.PIPTags == nil) && maps.Equal(c.PIPTags, other.PIPTags) &&
 		(c.IPTags == nil) == (other.IPTags == nil) && maps.Equal(c.IPTags, other.IPTags) &&
 		strPtrEqual(c.DNSLabel, other.DNSLabel) && strings.EqualFold(c.PIPPrefixID, other.PIPPrefixID)
 }
@@ -182,6 +183,11 @@ func (c *InboundConfig) samePublicIPSelector(other *InboundConfig) bool {
 func (c *InboundConfig) changesPublicIPAllocation(previous *InboundConfig) bool {
 	return !c.samePublicIPSelector(previous) || c != nil && c.PIPPrefixID != "" &&
 		(previous == nil || !strings.EqualFold(c.PIPPrefixID, previous.PIPPrefixID))
+}
+
+// A resource edit can reapply explicit IP tags even when the tag annotation itself is unchanged.
+func (c *InboundConfig) needsIPTagCheck(previous *InboundConfig) bool {
+	return c != nil && c.IPTags != nil && (previous == nil || !c.sameSettings(previous))
 }
 
 func (c *InboundConfig) requestsPublicIPChanges() bool {
@@ -407,6 +413,8 @@ type ServiceOperationState struct {
 	publicIP *publicIPBinding
 	// Unlike RetryCount, this changes on dispatch and survives edits that reset backoff.
 	frontendAttempt uint64
+	// Serving ports were recovered, but a rejected edit deferred ingress publication.
+	ingressPending bool
 	// NSGPrepared permits a protected LB update for the current accepted configuration.
 	NSGPrepared bool
 	// RetainedBackendPorts covers recovered and retired-attempt ports, not a confirmed LB configuration.
@@ -521,6 +529,8 @@ type DiffTracker struct {
 	startupNodeIPs map[string][]string
 	// Only used before the workers start, while the Service operations are seeded.
 	startupPublicIPs map[string]*publicIPBinding
+	// Startup evidence only, never permission to publish. Guarded by mu.
+	deferredServing map[string]*servingBaseline
 
 	// Engine state management
 	pendingServiceOps       map[string]*ServiceOperationState

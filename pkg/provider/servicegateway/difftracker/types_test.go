@@ -74,5 +74,6 @@ func TestInboundConfigEquals_ComparesEveryField(t *testing.T) {
 	}
 
 	assert.True(t, base().Equals(base()), "control: identical configs must compare equal")
+	assert.False(t, (&InboundConfig{PIPTags: map[string]string{}}).Equals(&InboundConfig{}), "removing empty Public IP tags must be detected as a correction")
 	assert.False(t, (&InboundConfig{}).Equals(&InboundConfig{IPTags: map[string]string{}}), "clearing IP tags is different from omitting them")
 }

@@ -447,6 +447,120 @@ func TestNICPolicyWarningUsesKubernetesUID(t *testing.T) {
 	}
 }
 
+func TestNICPoliciesValidateIPTagsBeforeAcceptingSources(t *testing.T) {
+	const name = "svc-lb"
+	for _, tc := range []struct {
+		name, tags                     string
+		liveTag                        string
+		changeDNS, changePort          bool
+		prefix                         *armnetwork.SubResource
+		enabled, removeSources, accept bool
+	}{
+		{name: "disabled", tags: "FirstPartyUsage=/NonProd"},
+		{name: "clear and remove restriction", removeSources: true},
+		{name: "other tag type", tags: "RoutingPreference=Internet", enabled: true},
+		{name: "inherited tags", tags: "FirstPartyUsage=/NonProd", prefix: &armnetwork.SubResource{ID: ptr.To(testPrefixID)}, enabled: true},
+		{name: "prefix without ID", tags: "FirstPartyUsage=/NonProd", prefix: &armnetwork.SubResource{}, enabled: true},
+		{name: "unchanged inherited tags", tags: "FirstPartyUsage=/Prod", prefix: &armnetwork.SubResource{}, accept: true},
+		{name: "unchanged", tags: "FirstPartyUsage=/Prod", accept: true},
+		{name: "matches live tag", tags: "FirstPartyUsage=/NonProd", liveTag: "/NonProd", accept: true},
+		{name: "DNS edit with stale tag", tags: "FirstPartyUsage=/Prod", liveTag: "/NonProd", changeDNS: true, removeSources: true},
+		{name: "port edit with stale tag", tags: "FirstPartyUsage=/Prod", liveTag: "/NonProd", changePort: true},
+		{name: "allowed change", tags: "FirstPartyUsage=/NonProd", enabled: true, accept: true},
+		{name: "allowed clear", enabled: true, accept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := nsgKubeService(name, "20.0.0.0/8")
+			svc.Annotations[consts.ServiceAnnotationIPTagsForPublicIP] = "FirstPartyUsage=/Prod"
+			dt, cloud, _ := newNSGTestTracker(t, svc)
+			dt.config.EnableIPTagMutationForExistingPublicIP = tc.enabled
+			op := dt.pendingServiceOps[name]
+			accepted := op.Config.InboundConfig
+			pip, lb, _, err := buildInboundServiceResources(name, accepted, dt.config)
+			if !assert.NoError(t, err) {
+				return
+			}
+			pip.Properties.IPAddress = ptr.To("203.0.113.7")
+			attachTestPublicIP(&pip, name, dt.config)
+			pip.Properties.PublicIPPrefix = tc.prefix
+			lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			dt.startupPublicIPs = dt.startupInboundPublicIPs(context.Background(), map[string]*v1.Service{name: svc},
+				map[string]*armnetwork.LoadBalancer{name: &lb}, []*armnetwork.PublicIPAddress{&pip})
+			op.publicIP = dt.startupPublicIPs[name]
+			dt.startupPublicIPs = nil
+			addNSGTestBackend(dt, name, "10.0.0.1", "10.1.0.1", "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			writes := cloud.groupWrites
+
+			svc.Annotations[consts.ServiceAnnotationIPTagsForPublicIP] = tc.tags
+			svc.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+			if tc.changeDNS {
+				svc.Annotations[consts.ServiceAnnotationDNSLabelName] = "new-label"
+			}
+			if tc.changePort {
+				svc.Spec.Ports[0].Port = 81
+			}
+			if tc.removeSources {
+				delete(svc.Annotations, consts.ServiceAnnotationAllowedIPRanges)
+			}
+			if tc.liveTag != "" {
+				pip.Properties.IPTags = ipTagsFromMap(map[string]string{"FirstPartyUsage": tc.liveTag})
+			}
+			if tc.changeDNS || tc.changePort || tc.tags != "FirstPartyUsage=/Prod" {
+				ips := mock_publicipaddressclient.NewMockInterface(gomock.NewController(t))
+				dt.networkClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetPublicIPAddressClient().Return(ips)
+				ips.EXPECT().Get(gomock.Any(), dt.config.ResourceGroup, *pip.Name, nil).Return(&pip, nil)
+			}
+			err = dt.ReconcileInboundService(svc)
+			oldSource, newSource := armnetwork.SecurityRuleAccessAllow, armnetwork.SecurityRuleAccessDeny
+			if tc.accept {
+				assert.NoError(t, err)
+				oldSource, newSource = newSource, oldSource
+			} else {
+				var rejected *InboundConfigValidationError
+				if assert.ErrorAs(t, err, &rejected) {
+					assert.Equal(t, "ServiceGatewayConfigurationRejected", rejected.Reason)
+					assert.Contains(t, rejected.Message, consts.ServiceAnnotationIPTagsForPublicIP)
+				}
+				assert.Same(t, accepted, op.Config.InboundConfig)
+				assert.Empty(t, dt.serviceUpdaterTrigger)
+				assert.Empty(t, dt.dirtyNICPolicies)
+			}
+			// NIC preparation may run before the Service worker sees the update.
+			prepareNSGTest(t, dt)
+			assert.Equal(t, writes+wantedCalls(tc.accept), cloud.groupWrites)
+			if assert.Len(t, cloud.groups, 1) {
+				for _, group := range cloud.groups {
+					assert.Equal(t, oldSource, nsgTestAccess(t, group.Properties.SecurityRules, "20.1.2.3", "10.1.0.1", 8080, armnetwork.SecurityRuleProtocolTCP))
+					assert.Equal(t, newSource, nsgTestAccess(t, group.Properties.SecurityRules, "40.1.2.3", "10.1.0.1", 8080, armnetwork.SecurityRuleProtocolTCP))
+				}
+			}
+		})
+	}
+}
+
+func TestNICPoliciesRejectInvalidFrontendBeforeChangingSources(t *testing.T) {
+	service := nsgKubeService("svc-lb", "20.0.0.0/8")
+	dt, cloud, _ := newNSGTestTracker(t, service)
+	addNSGTestBackend(dt, "svc-lb", "10.0.0.1", "10.1.0.1", "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	writes := cloud.groupWrites
+
+	service.Spec.Ports[0].Port = 65535
+	service.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+	assert.ErrorContains(t, dt.ReconcileInboundService(service), "frontend port 65535")
+	assert.Empty(t, dt.serviceUpdaterTrigger)
+	prepareNSGTest(t, dt)
+	assert.Equal(t, writes, cloud.groupWrites)
+	assert.Len(t, cloud.groups, 1)
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow,
+			nsgTestAccess(t, group.Properties.SecurityRules, "20.1.2.3", "10.1.0.1", 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny,
+			nsgTestAccess(t, group.Properties.SecurityRules, "40.1.2.3", "10.1.0.1", 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
 func TestNICPoliciesSourceOnlyUpdatesAndRemoval(t *testing.T) {
 	service := nsgKubeService("svc-lb", "20.0.0.0/8")
 	dt, cloud, _ := newNSGTestTracker(t, service)
@@ -689,6 +803,13 @@ func TestNICPoliciesForgetsDeletedUnrestrictedServices(t *testing.T) {
 	assert.False(t, retained, "deletion retires the single shared Service record")
 }
 
+func mockNSGTerminalLBRead(t *testing.T, dt *DiffTracker, name string) {
+	t.Helper()
+	lbs := mock_loadbalancerclient.NewMockInterface(gomock.NewController(t))
+	dt.networkClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetLoadBalancerClient().Return(lbs)
+	lbs.EXPECT().Get(gomock.Any(), dt.config.ResourceGroup, name, nil).Return(nil, newTerminalError(errors.New("terminal worker failure")))
+}
+
 func TestNICPoliciesDeletesUnpublishedRules(t *testing.T) {
 	for _, family := range []struct {
 		name, location, backend, sources, deniedSource string
@@ -703,7 +824,6 @@ func TestNICPoliciesDeletesUnpublishedRules(t *testing.T) {
 					ctx := context.Background()
 					service := nsgKubeService("svc-lb", family.sources)
 					service.Spec.IPFamilies = []v1.IPFamily{family.ipFamily}
-					service.Spec.Ports[0].Port = 65535
 					dt, cloud, _ := newNSGTestTracker(t, service)
 					delete(dt.pendingServiceOps, "svc-lb")
 					dt.prepareNICPolicyInitialization(map[string]*v1.Service{"svc-lb": service}, nil, nil)
@@ -723,6 +843,7 @@ func TestNICPoliciesDeletesUnpublishedRules(t *testing.T) {
 						assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t,
 							group.Properties.SecurityRules, family.deniedSource, family.backend, 8080, armnetwork.SecurityRuleProtocolTCP))
 					}
+					mockNSGTerminalLBRead(t, dt, "svc-lb")
 					worker := NewServiceUpdater(ctx, dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
 					t.Cleanup(worker.Stop)
 					worker.processBatch()
@@ -2017,8 +2138,9 @@ func TestNICPoliciesUpdatesSourcePolicyWhileLBParked(t *testing.T) {
 			worker := NewServiceUpdater(ctx, dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
 			t.Cleanup(worker.Stop)
 			if parked {
-				service.Spec.Ports[0].Port = 65535
+				service.Spec.Ports[0].Port = 81
 				assert.NoError(t, dt.ReconcileInboundService(service))
+				mockNSGTerminalLBRead(t, dt, "svc-lb")
 				worker.processBatch()
 				worker.wg.Wait()
 				assert.True(t, dt.pendingServiceOps["svc-lb"].CreationFailedTerminal)
@@ -2054,7 +2176,7 @@ func TestNICPoliciesUpdatesSourcePolicyWhileLBParked(t *testing.T) {
 				}
 				worker.processBatch()
 				worker.wg.Wait()
-				assert.Equal(t, parked, op.CreationFailedTerminal, "source changes must not rearm the invalid LB shape")
+				assert.Equal(t, parked, op.CreationFailedTerminal, "source changes must not rearm a parked LB update")
 				assert.Equal(t, int32(80), op.LastAppliedConfig.InboundConfig.FrontendPorts[0].Port)
 			}
 		})
@@ -2326,6 +2448,60 @@ func TestNICPoliciesKeepsOldBackendPortsUntilLoadBalancerUpdateCompletes(t *test
 		assert.Equal(t, armnetwork.SecurityRuleAccessDeny,
 			nsgTestAccess(t, group.Properties.SecurityRules, "40.1.2.3", "10.1.0.1", 9090, armnetwork.SecurityRuleProtocolTCP))
 	}
+}
+
+func TestNICPoliciesRetainServingPortUntilLBConfirmsUpdate(t *testing.T) {
+	const name = "svc-lb"
+	ctx := context.Background()
+	service := nsgKubeService(name, "20.0.0.0/8")
+	dt, cloud, _ := newNSGTestTracker(t, service)
+	addNSGTestBackend(dt, name, "10.0.0.1", "10.1.0.1", "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	op := dt.pendingServiceOps[name]
+	pip, prior, _, err := buildInboundServiceResources(name, op.Config.InboundConfig, dt.config)
+	assert.NoError(t, err)
+	prior.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+	op.publicIP = &publicIPBinding{id: *pip.ID, address: "203.0.113.1"}
+
+	service.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	assert.NoError(t, dt.ReconcileInboundService(service))
+	locations := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	locations.process(ctx)
+	assert.True(t, op.NSGPrepared)
+	lbs := mock_loadbalancerclient.NewMockInterface(gomock.NewController(t))
+	dt.networkClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+	worker := NewServiceUpdater(ctx, dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
+	defer worker.Stop()
+	checkPorts := func(oldAccess armnetwork.SecurityRuleAccess) {
+		t.Helper()
+		locations.process(ctx)
+		assert.Len(t, cloud.groups, 1)
+		for _, group := range cloud.groups {
+			rules := group.Properties.SecurityRules
+			assert.Equal(t, oldAccess, nsgTestAccess(t, rules, "40.1.2.3", "10.1.0.1", 8080, armnetwork.SecurityRuleProtocolTCP))
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "40.1.2.3", "10.1.0.1", 9090, armnetwork.SecurityRuleProtocolTCP))
+		}
+	}
+
+	lbs.EXPECT().Get(gomock.Any(), "network-rg", name, nil).Return(&prior, nil)
+	lbs.EXPECT().CreateOrUpdate(gomock.Any(), "network-rg", name, gomock.Any()).Return(&prior, nil)
+	worker.processBatch()
+	worker.wg.Wait()
+	assert.Equal(t, int32(8080), op.LastAppliedConfig.InboundConfig.BackendPorts[0].Port)
+	assert.False(t, op.NextRetryAt.IsZero())
+	checkPorts(armnetwork.SecurityRuleAccessDeny)
+	if !assert.Equal(t, StateUpdateInProgress, op.State) {
+		return
+	}
+
+	lbs.EXPECT().Get(gomock.Any(), "network-rg", name, nil).Return(&prior, nil)
+	lbs.EXPECT().CreateOrUpdate(gomock.Any(), "network-rg", name, gomock.Any()).DoAndReturn(successfulLBWrite)
+	op.NextRetryAt = time.Time{}
+	worker.processBatch()
+	worker.wg.Wait()
+	assert.Equal(t, StateCreated, op.State)
+	assert.Equal(t, int32(9090), op.LastAppliedConfig.InboundConfig.BackendPorts[0].Port)
+	checkPorts(armnetwork.SecurityRuleAccessAllow)
 }
 
 func TestNICPoliciesPublishesOnlyConfirmedLBPorts(t *testing.T) {
@@ -2634,6 +2810,7 @@ func TestNICPoliciesRecoversFailedLBFromObservedTarget(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			service := nsgKubeService("svc-lb", tt.observed)
+			service.Finalizers = []string{ServiceGatewayServiceCleanupFinalizer}
 			if tt.observed == "" {
 				service.Annotations = nil
 			}
@@ -2656,8 +2833,9 @@ func TestNICPoliciesRecoversFailedLBFromObservedTarget(t *testing.T) {
 			}
 			assert.NoError(t, dt.ReconcileInboundService(service))
 			addNSGTestBackend(dt, "svc-lb", "10.0.0.1", "10.1.0.2", "")
-			_, live, _, err := buildInboundServiceResources("svc-lb", op.Config.InboundConfig, dt.config)
+			pip, live, _, err := buildInboundServiceResources("svc-lb", op.Config.InboundConfig, dt.config)
 			assert.NoError(t, err)
+			live.Etag = ptr.To("failed-version")
 			live.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
 			client := mock_loadbalancerclient.NewMockInterface(gomock.NewController(t))
 			dt.networkClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetLoadBalancerClient().Return(client).AnyTimes()
@@ -2665,6 +2843,13 @@ func TestNICPoliciesRecoversFailedLBFromObservedTarget(t *testing.T) {
 			writes := cloud.groupWrites
 			puts := 0
 			if tt.want {
+				_, err = dt.kubeClient.CoreV1().Services(service.Namespace).Update(ctx, service, metav1.UpdateOptions{})
+				assert.NoError(t, err)
+				pip.Properties.IPAddress = ptr.To(op.publicIP.address)
+				attachTestPublicIP(&pip, "svc-lb", dt.config)
+				ips := mock_publicipaddressclient.NewMockInterface(gomock.NewController(t))
+				dt.networkClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetPublicIPAddressClient().Return(ips).AnyTimes()
+				ips.EXPECT().Get(gomock.Any(), "network-rg", *pip.Name, nil).Return(&pip, nil).Times(2)
 				client.EXPECT().Get(gomock.Any(), "network-rg", "svc-lb", nil).Return(&live, nil).Times(1)
 				client.EXPECT().CreateOrUpdate(gomock.Any(), "network-rg", "svc-lb", gomock.Any()).
 					DoAndReturn(func(_ context.Context, _, _ string, lb armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
@@ -2673,6 +2858,8 @@ func TestNICPoliciesRecoversFailedLBFromObservedTarget(t *testing.T) {
 						ports, err := loadBalancerBackendPorts(&lb)
 						assert.NoError(t, err)
 						assert.Equal(t, []PortMapping{{Port: tt.port, Protocol: "TCP"}}, ports)
+						assert.Equal(t, live.Etag, lb.Etag)
+						lb.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
 						return &lb, nil
 					})
 			} else {

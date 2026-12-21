@@ -17,7 +17,9 @@ limitations under the License.
 package difftracker
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"net"
 	"regexp"
 	"slices"
@@ -296,13 +298,8 @@ func buildInboundServiceResources(serviceName string, config *InboundConfig, dtC
 				backendPort = config.BackendPorts[i].Port
 			}
 
-			// Azure accepts 1-65534 for a load-balancing rule's frontend port and 1-65535 for its
-			// backend port; the asymmetry is the API's, not a typo.
-			if frontendPort.Port < 1 || frontendPort.Port > 65534 {
-				return pip, lb, servicesDTO, fmt.Errorf("buildInboundServiceResources: frontend port %d out of range (1-65534) for service %s", frontendPort.Port, serviceName)
-			}
-			if backendPort < 1 || backendPort > 65535 {
-				return pip, lb, servicesDTO, fmt.Errorf("buildInboundServiceResources: backend port %d out of range (1-65535) for service %s", backendPort, serviceName)
+			if err := validateInboundRulePorts(frontendPort.Port, backendPort); err != nil {
+				return pip, lb, servicesDTO, fmt.Errorf("buildInboundServiceResources: %w for service %s", err, serviceName)
 			}
 
 			var protocol armnetwork.TransportProtocol
@@ -910,8 +907,7 @@ func AdmitInboundService(service *v1.Service) (*InboundConfig, error) {
 }
 
 // ValidateInboundConfig rejects inbound Service specs the PodIP backend pool cannot support,
-// returning an *InboundConfigValidationError whose Reason is the Event reason to surface. Without
-// this fast check the engine would terminal-park the create asynchronously with no visible cause.
+// returning an *InboundConfigValidationError before the engine accepts ports or source policy.
 // A nil config (a port-less Service) is treated as valid; the caller handles that case separately.
 func ValidateInboundConfig(config *InboundConfig) error {
 	if config == nil {
@@ -1014,6 +1010,7 @@ func ValidateInboundConfig(config *InboundConfig) error {
 	// Two service ports mapping to the same (protocol, backend port) collide on the PodIP backend
 	// pool (Azure's RulesUseSameBackendPortProtocolAndPool with floating IP disabled).
 	seenBackend := make(map[string]int32, len(config.FrontendPorts))
+	var portErr error
 	for i, fp := range config.FrontendPorts {
 		backendPort := fp.Port
 		if i < len(config.BackendPorts) {
@@ -1027,8 +1024,28 @@ func ValidateInboundConfig(config *InboundConfig) error {
 			}
 		}
 		seenBackend[key] = fp.Port
+		// Keep reporting collisions first, even if an earlier port is out of range.
+		if portErr == nil {
+			portErr = validateInboundRulePorts(fp.Port, backendPort)
+		}
 	}
+	return portErr
+}
 
+// Azure permits 65535 as a backend port, but not as a frontend port.
+func validateInboundRulePorts(frontendPort, backendPort int32) error {
+	if frontendPort < 1 || frontendPort > 65534 {
+		return &InboundConfigValidationError{
+			Reason:  "InvalidFrontendPort",
+			Message: fmt.Sprintf("frontend port %d out of range (1-65534)", frontendPort),
+		}
+	}
+	if backendPort < 1 || backendPort > 65535 {
+		return &InboundConfigValidationError{
+			Reason:  "InvalidBackendPort",
+			Message: fmt.Sprintf("backend port %d out of range (1-65535)", backendPort),
+		}
+	}
 	return nil
 }
 
@@ -1038,34 +1055,73 @@ func publicIPAddressID(subscriptionID, resourceGroup, name string) string {
 
 // A binding is observed Azure state, not a copy of the user's desired selector.
 type publicIPBinding struct {
-	id, address, prefixID string
+	id, address string
+	// While the attachment is pending, address retains only a previously confirmed ingress.
+	pendingAddress string
+	// A prefix still supplies the IP tags when Azure omits its ID.
+	prefixID *string
+	// Nil means unobserved; an empty map means Azure reported no IP tags.
+	ipTags map[string]string
+}
+
+func observedPrefixID(prefix *armnetwork.SubResource) *string {
+	if prefix == nil {
+		return nil
+	}
+	return to.Ptr(derefString(prefix.ID))
+}
+
+func samePrefixID(a, b *string) bool {
+	return (a == nil) == (b == nil) && strings.EqualFold(derefString(a), derefString(b))
 }
 
 func (b *publicIPBinding) managed(serviceName string, cfg Config) bool {
 	return strings.EqualFold(b.id, managedPublicIPID(PublicIPName(serviceName), cfg))
 }
 
-// A detached default can constrain the prefix, but is not evidence of a serving address.
-func detachedPublicIPBinding(serviceName, owner string, pip *armnetwork.PublicIPAddress, cfg Config) *publicIPBinding {
+func (b *publicIPBinding) allocatedAddress() string {
+	return cmp.Or(b.address, b.pendingAddress)
+}
+
+func (b publicIPBinding) pending() *publicIPBinding {
+	b.pendingAddress, b.address = b.allocatedAddress(), ""
+	return &b
+}
+
+func (b *publicIPBinding) matchesAllocation(other *publicIPBinding) bool {
+	address := b.allocatedAddress()
+	return other != nil && strings.EqualFold(b.id, other.id) && samePrefixID(b.prefixID, other.prefixID) &&
+		(address == "" || address == other.allocatedAddress())
+}
+
+func (b *publicIPBinding) replacementError() error {
+	return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
+		Message: fmt.Sprintf("cannot change the allocated Public IP %q; restore the selector or recreate the Service", b.id)}
+}
+
+func detachedPublicIPBinding(serviceName, owner string, pip *armnetwork.PublicIPAddress, cfg Config, selecting bool) (*publicIPBinding, error) {
 	name := PublicIPName(serviceName)
 	id := managedPublicIPID(name, cfg)
-	if !ownsPublicIP(pip) || !matchesInboundOwner(pip.Tags, owner, cfg.ClusterName) ||
-		!strings.EqualFold(derefString(pip.Name), name) || !strings.EqualFold(derefString(pip.ID), id) {
-		return nil
+	if !strings.EqualFold(derefString(pip.Name), name) || !strings.EqualFold(derefString(pip.ID), id) {
+		return nil, fmt.Errorf("cannot confirm the identity of Public IP %q", id)
+	}
+	if !ownsPublicIP(pip) || !matchesInboundOwner(pip.Tags, owner, cfg.ClusterName) {
+		if selecting {
+			// An unrelated IP with the generated name does not reserve a different selector.
+			return nil, nil
+		}
+		return nil, fmt.Errorf("public IP %q does not have compatible ownership", id)
 	}
 	p := pip.Properties
 	if p == nil || p.IPConfiguration != nil || p.NatGateway != nil || p.ProvisioningState == nil ||
 		(*p.ProvisioningState != armnetwork.ProvisioningStateSucceeded && *p.ProvisioningState != armnetwork.ProvisioningStateFailed) {
-		return nil
+		return nil, fmt.Errorf("cannot confirm a detached Public IP %q", id)
 	}
-	binding := &publicIPBinding{id: id}
-	if p.PublicIPPrefix != nil {
-		binding.prefixID = derefString(p.PublicIPPrefix.ID)
-		if binding.prefixID == "" {
-			return nil
-		}
+	prefixID := observedPrefixID(p.PublicIPPrefix)
+	if prefixID != nil && *prefixID == "" {
+		return nil, fmt.Errorf("cannot confirm the prefix of Public IP %q", id)
 	}
-	return binding
+	return &publicIPBinding{id: id, pendingAddress: canonicalIP(derefString(p.IPAddress)), prefixID: prefixID, ipTags: ipTagMap(p.IPTags)}, nil
 }
 
 func (b *publicIPBinding) validate(serviceName string, c *InboundConfig, cfg Config) error {
@@ -1081,36 +1137,83 @@ func (b *publicIPBinding) validate(serviceName string, c *InboundConfig, cfg Con
 		} else {
 			id, err := arm.ParseResourceID(b.id)
 			match = err == nil && strings.EqualFold(id.SubscriptionID, cfg.networkResourceSubscriptionID()) &&
-				strings.EqualFold(id.ResourceGroupName, group) && c.LoadBalancerIP == b.address
+				strings.EqualFold(id.ResourceGroupName, group) && c.LoadBalancerIP == b.allocatedAddress()
 		}
 	}
 	if !match {
-		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
-			Message: fmt.Sprintf("cannot change the serving Public IP %q; restore the selector or recreate the Service", b.id)}
+		return b.replacementError()
 	}
 	if !managed && c.requestsPublicIPChanges() {
 		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
 			Message: "a referenced Public IP is read-only; remove the Public IP tags, IP tags, DNS label and prefix settings"}
 	}
-	if c != nil && c.PIPPrefixID != "" && !strings.EqualFold(c.PIPPrefixID, b.prefixID) {
+	if c != nil && c.PIPPrefixID != "" && !strings.EqualFold(c.PIPPrefixID, derefString(b.prefixID)) {
 		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
 			Message: "cannot change the Public IP prefix of an existing Service; revert the annotation or recreate the Service"}
 	}
-	if c != nil && b.address != "" && !matchesIPFamily(c, b.address) {
+	if address := b.allocatedAddress(); c != nil && address != "" && !matchesIPFamily(c, address) {
 		return &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
-			Message: "the serving Public IP does not match the Service IP family"}
+			Message: "the allocated Public IP does not match the Service IP family"}
+	}
+	if c != nil && c.IPTags != nil {
+		if b.ipTags == nil {
+			return fmt.Errorf("waiting for verified IP tags on Public IP %q", b.id)
+		}
+		_, err := checkIPTagChange(b.ipTags, c.IPTags, b.prefixID != nil, cfg.EnableIPTagMutationForExistingPublicIP)
+		return err
 	}
 	return nil
 }
 
+func checkIPTagChange(current, desired map[string]string, fromPrefix, enabled bool) (bool, error) {
+	if desired == nil || maps.Equal(current, desired) {
+		return false, nil
+	}
+	if !enabled || fromPrefix || !onlyFirstPartyUsageChanged(current, desired) {
+		return false, &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
+			Message: fmt.Sprintf("remove %q to preserve existing IP tags; only FirstPartyUsage can change on a managed Public IP without a prefix when enableIPTagMutationForExistingPublicIP is enabled", consts.ServiceAnnotationIPTagsForPublicIP)}
+	}
+	return true, nil
+}
+
+func hasIngressForFamily(svc *v1.Service, config *InboundConfig) bool {
+	return slices.ContainsFunc(svc.Status.LoadBalancer.Ingress, func(i v1.LoadBalancerIngress) bool {
+		return matchesIPFamily(config, i.IP)
+	})
+}
+
 func matchesIPFamily(c *InboundConfig, address string) bool {
 	ip := net.ParseIP(address)
-	ipv6 := len(c.IPFamilies) == 1 && strings.EqualFold(c.IPFamilies[0], string(v1.IPv6Protocol))
+	ipv6 := c != nil && len(c.IPFamilies) == 1 && strings.EqualFold(c.IPFamilies[0], string(v1.IPv6Protocol))
 	return ip != nil && (ip.To4() == nil) == ipv6
 }
 
-// Reject partial or ambiguous LB reads. Only a 404 establishes that a new frontend can be created.
-func inboundFrontend(serviceName string, lb *armnetwork.LoadBalancer, cfg Config, repair *publicIPBinding) (*arm.ResourceID, error) {
+func servingInboundFrontend(serviceName string, lb *armnetwork.LoadBalancer, cfg Config) (*arm.ResourceID, error) {
+	id, err := inboundFrontendIdentity(serviceName, lb, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if *lb.Properties.ProvisioningState != armnetwork.ProvisioningStateSucceeded {
+		return nil, fmt.Errorf("load balancer %q has an unconfirmed frontend in state %q", serviceName, *lb.Properties.ProvisioningState)
+	}
+	return id, nil
+}
+
+// A failed LB can identify a repair or deletion target without proving it serves traffic.
+func inboundFrontendIdentity(serviceName string, lb *armnetwork.LoadBalancer, cfg Config) (*arm.ResourceID, error) {
+	id, err := inboundFrontendReference(serviceName, lb, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if state := *lb.Properties.ProvisioningState; state != armnetwork.ProvisioningStateSucceeded &&
+		state != armnetwork.ProvisioningStateFailed {
+		return nil, fmt.Errorf("load balancer %q has an unconfirmed frontend in state %q", serviceName, state)
+	}
+	return id, nil
+}
+
+// The reference alone does not establish that the frontend is serving.
+func inboundFrontendReference(serviceName string, lb *armnetwork.LoadBalancer, cfg Config) (*arm.ResourceID, error) {
 	expected := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/loadBalancers/%s",
 		cfg.networkResourceSubscriptionID(), cfg.ResourceGroup, serviceName)
 	if lb == nil || !strings.EqualFold(derefString(lb.ID), expected) || lb.Properties == nil ||
@@ -1126,11 +1229,6 @@ func inboundFrontend(serviceName string, lb *armnetwork.LoadBalancer, cfg Config
 		return nil, fmt.Errorf("load balancer %q has no matching public frontend", serviceName)
 	}
 	raw := derefString(f.Properties.PublicIPAddress.ID)
-	// The NIC policy handshake permits retrying a failed write to the same proven target.
-	if state := *lb.Properties.ProvisioningState; state != armnetwork.ProvisioningStateSucceeded &&
-		(state != armnetwork.ProvisioningStateFailed || repair == nil || !strings.EqualFold(repair.id, raw)) {
-		return nil, fmt.Errorf("load balancer %q has an unconfirmed frontend in state %q", serviceName, state)
-	}
 	id, err := arm.ParseResourceID(raw)
 	if err != nil || !byoResourceGroupNameRE.MatchString(id.ResourceGroupName) || !publicIPNameRE.MatchString(id.Name) ||
 		!strings.EqualFold(raw, publicIPAddressID(cfg.networkResourceSubscriptionID(), id.ResourceGroupName, id.Name)) {
@@ -1139,16 +1237,81 @@ func inboundFrontend(serviceName string, lb *armnetwork.LoadBalancer, cfg Config
 	return id, nil
 }
 
+type inboundFrontend struct {
+	ip     *arm.ResourceID
+	etag   *string
+	failed bool
+	repair bool
+}
+
+func observeInboundFrontend(name string, lb *armnetwork.LoadBalancer, cfg Config, previous *publicIPBinding) (*inboundFrontend, error) {
+	id, err := inboundFrontendIdentity(name, lb, cfg)
+	if err != nil {
+		return nil, err
+	}
+	f := &inboundFrontend{ip: id, etag: lb.Etag, failed: *lb.Properties.ProvisioningState == armnetwork.ProvisioningStateFailed}
+	// The LB may have settled before the worker could confirm the IP attachment.
+	f.repair = f.failed || previous != nil && previous.pendingAddress != ""
+	if f.repair {
+		if !strings.EqualFold(derefString(lb.Name), name) {
+			return nil, fmt.Errorf("load balancer %q returned an unexpected name", name)
+		}
+		version, err := resourceETag(fmt.Sprintf("load balancer %q", name), lb.Etag)
+		if err != nil {
+			return nil, err
+		}
+		f.etag = &version
+	}
+	return f, nil
+}
+
+func (f *inboundFrontend) allocation(name, owner string, svc *v1.Service, pip *armnetwork.PublicIPAddress, cfg Config) (*publicIPBinding, error) {
+	binding, err := observedPublicIP(name, owner, f.ip, pip, cfg, f.attached(pip))
+	if err != nil || !f.repair {
+		return binding, err
+	}
+	if err := binding.checkRepairService(name, svc); err != nil {
+		return nil, err
+	}
+	return binding.pending(), nil
+}
+
+// Only a failed write may leave the frontend and IP disagreeing about attachment.
+func (f *inboundFrontend) attached(pip *armnetwork.PublicIPAddress) bool {
+	return f != nil && (!f.failed || pip != nil && pip.Properties != nil && pip.Properties.IPConfiguration != nil)
+}
+
+func (b *publicIPBinding) checkRepairService(name string, svc *v1.Service) error {
+	if svc == nil || ServiceName(svc) != name || serviceNeedsFinalizerRecovery(svc) || !hasServiceGatewayFinalizer(svc) {
+		return fmt.Errorf("cannot verify the Service for failed load balancer %q", name)
+	}
+	return b.checkServiceAllocation(svc)
+}
+
+func (b *publicIPBinding) checkServiceAllocation(svc *v1.Service) error {
+	if b.prefixID != nil && *b.prefixID == "" {
+		return fmt.Errorf("cannot confirm the prefix of Public IP %q", b.id)
+	}
+	address := net.ParseIP(b.allocatedAddress())
+	for _, ingress := range svc.Status.LoadBalancer.Ingress {
+		if ingress.IP == "" {
+			continue
+		}
+		ip := net.ParseIP(ingress.IP)
+		if ip == nil || (ip.To4() == nil) == (address.To4() == nil) && !ip.Equal(address) {
+			return fmt.Errorf("public IP %q does not match the Service ingress", b.id)
+		}
+	}
+	return nil
+}
+
 func observedPublicIP(serviceName, owner string, id *arm.ResourceID, pip *armnetwork.PublicIPAddress, cfg Config, attached bool) (*publicIPBinding, error) {
 	if pip == nil || !strings.EqualFold(derefString(pip.ID), id.String()) || !strings.EqualFold(derefString(pip.Name), id.Name) ||
 		pip.Properties == nil || pip.Properties.ProvisioningState == nil || *pip.Properties.ProvisioningState != armnetwork.ProvisioningStateSucceeded {
 		return nil, fmt.Errorf("public IP %q has no matching settled resource", id.String())
 	}
 	p := pip.Properties
-	b := &publicIPBinding{id: id.String(), address: canonicalIP(derefString(p.IPAddress))}
-	if p.PublicIPPrefix != nil {
-		b.prefixID = derefString(p.PublicIPPrefix.ID)
-	}
+	b := &publicIPBinding{id: id.String(), address: canonicalIP(derefString(p.IPAddress)), prefixID: observedPrefixID(p.PublicIPPrefix)}
 	if p.NatGateway != nil || p.IPConfiguration != nil && !strings.EqualFold(derefString(p.IPConfiguration.ID), inboundFrontendID(serviceName, cfg)) {
 		return nil, &InboundConfigValidationError{Reason: "SharedPublicIPNotSupported",
 			Message: fmt.Sprintf("Public IP %q is already attached to another resource", b.id)}
@@ -1170,6 +1333,9 @@ func observedPublicIP(serviceName, owner string, id *arm.ResourceID, pip *armnet
 		!strings.EqualFold(strings.ReplaceAll(derefString(pip.Location), " ", ""), strings.ReplaceAll(cfg.Location, " ", "")) {
 		return nil, &InboundConfigValidationError{Reason: "ServiceGatewayConfigurationRejected",
 			Message: fmt.Sprintf("Public IP %q must be a static StandardV2 address in %q", b.id, cfg.Location)}
+	}
+	if b.managed(serviceName, cfg) {
+		b.ipTags = ipTagMap(p.IPTags)
 	}
 	return b, nil
 }

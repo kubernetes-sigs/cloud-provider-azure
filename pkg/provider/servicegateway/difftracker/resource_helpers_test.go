@@ -136,6 +136,49 @@ func TestValidateInboundConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "frontend and backend port limits are inclusive",
+			config: &InboundConfig{
+				FrontendPorts: []PortMapping{{Port: 1, Protocol: "TCP"}, {Port: 65534, Protocol: "UDP"}},
+				BackendPorts:  []PortMapping{{Port: 1, Protocol: "TCP"}, {Port: 65535, Protocol: "UDP"}},
+			},
+		},
+		{
+			name:       "zero frontend port",
+			config:     &InboundConfig{FrontendPorts: []PortMapping{{Port: 0, Protocol: "TCP"}}},
+			wantReason: "InvalidFrontendPort",
+		},
+		{
+			name: "second frontend port exceeds Azure limit with default target",
+			config: &InboundConfig{
+				FrontendPorts: []PortMapping{{Port: 80, Protocol: "TCP"}, {Port: 65535, Protocol: "UDP"}},
+			},
+			wantReason: "InvalidFrontendPort",
+		},
+		{
+			name: "zero backend port",
+			config: &InboundConfig{
+				FrontendPorts: []PortMapping{{Port: 80, Protocol: "TCP"}},
+				BackendPorts:  []PortMapping{{Port: 0, Protocol: "TCP"}},
+			},
+			wantReason: "InvalidBackendPort",
+		},
+		{
+			name: "second backend port exceeds Azure limit",
+			config: &InboundConfig{
+				FrontendPorts: []PortMapping{{Port: 80, Protocol: "TCP"}, {Port: 81, Protocol: "TCP"}},
+				BackendPorts:  []PortMapping{{Port: 8080, Protocol: "TCP"}, {Port: 65536, Protocol: "TCP"}},
+			},
+			wantReason: "InvalidBackendPort",
+		},
+		{
+			name: "backend collision still takes precedence over an invalid frontend",
+			config: &InboundConfig{
+				FrontendPorts: []PortMapping{{Port: 65535, Protocol: "TCP"}, {Port: 81, Protocol: "TCP"}},
+				BackendPorts:  []PortMapping{{Port: 8080, Protocol: "TCP"}, {Port: 8080, Protocol: "TCP"}},
+			},
+			wantReason: "UnsupportedBackendPortCollision",
+		},
+		{
 			name: "dual-stack rejected",
 			config: &InboundConfig{
 				FrontendPorts: []PortMapping{{Port: 80, Protocol: "TCP"}},

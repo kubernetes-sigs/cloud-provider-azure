@@ -287,7 +287,7 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 		utils.Logf("✓ Internal service was rejected with a warning event and no Azure resources")
 	})
 
-	It("should reject unsupported restrictions, Private Link, health probes and invalid Public IP settings", func() {
+	It("should reject unsupported restrictions, Private Link, health probes, invalid frontend ports and invalid Public IP settings", func() {
 		cases := []struct {
 			name   string
 			reason string
@@ -295,6 +295,9 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 		}{
 			{"source-ranges", "UnsupportedAccessRestriction", func(s *v1.Service) {
 				s.Spec.LoadBalancerSourceRanges = []string{"203.0.113.0/24"}
+			}},
+			{"invalid-frontend-port", "InvalidFrontendPort", func(s *v1.Service) {
+				s.Spec.Ports[0].Port = 65535
 			}},
 			{"reserved-pip-tag", "InvalidPIPTags", func(s *v1.Service) {
 				s.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "k8s-azure-ccm-managed=false"}
