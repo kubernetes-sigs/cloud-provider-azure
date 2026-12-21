@@ -17,7 +17,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/storage/armstorage/v2 v2.0.0
 	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets v1.5.1
 	github.com/Azure/msi-dataplane v0.4.3
-	github.com/go-faker/faker/v4 v4.12.1
+	github.com/go-faker/faker/v4 v4.13.0
 	github.com/google/uuid v1.6.0
 	github.com/onsi/ginkgo/v2 v2.38.0
 	github.com/onsi/gomega v1.46.0
