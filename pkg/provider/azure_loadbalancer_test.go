@@ -5810,7 +5810,7 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 				WithUID("test1").
 				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
 				WithPorts(k8sFx.TCPPort(80)).
-				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol), "HtTp").
+				WithAnnotation("service.beta.kubernetes.io/port_80_health-probe_protocol", "HtTp").
 				Build(),
 			expectedRules:  tcp80RulesResetUnset(),
 			expectedProbes: getDefaultTestProbes("Http", "/"),
@@ -5821,7 +5821,7 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 				WithUID("test1").
 				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
 				WithPorts(k8sFx.TCPPort(80)).
-				WithAnnotation(consts.ServiceAnnotationDisableTCPReset, "true").
+				WithAnnotation("service.beta.kubernetes.io/azure-load-balancer-disable-tcp-reset", "true").
 				Build(),
 			loadBalancerSKU: "standard",
 			expectedRules: map[bool][]*armnetwork.LoadBalancingRule{
@@ -5878,7 +5878,7 @@ func TestReconcileLoadBalancerRuleCommon(t *testing.T) {
 				WithUID("test1").
 				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
 				WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(8000)).
-				WithAnnotation(consts.BuildHealthProbeAnnotationKeyForPort(8000, consts.HealthProbeParamsPort), "port-tcp-80").
+				WithAnnotation("service.beta.kubernetes.io/port_8000_health-probe_port", "port-tcp-80").
 				Build(),
 			expectedRules: tcp80And8000Rules(),
 			expectedProbes: map[bool][]*armnetwork.Probe{
