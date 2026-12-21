@@ -253,6 +253,11 @@ func TestDeleteLBBackendPool(t *testing.T) {
 			description: "DeleteLBBackendPool should not report an error if the api call succeeds",
 		},
 		{
+			description: "polling timed out after Azure accepted the delete",
+			deleteErr:   context.DeadlineExceeded,
+			expectedErr: true,
+		},
+		{
 			description: "DeleteLBBackendPool should report an error if the api call fails",
 			deleteErr: &azcore.ResponseError{
 				StatusCode: http.StatusPreconditionFailed,
@@ -265,8 +270,12 @@ func TestDeleteLBBackendPool(t *testing.T) {
 		backendClient := az.NetworkClientFactory.GetBackendAddressPoolClient().(*mock_backendaddresspoolclient.MockInterface)
 		backendClient.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.deleteErr)
 
+		az.lbCache.Set("kubernetes", "cached")
 		err := az.DeleteLBBackendPool(context.TODO(), "kubernetes", "kubernetes")
 		assert.Equal(t, tc.expectedErr, err != nil)
+		_, exists, err := az.lbCache.GetStore().GetByKey("kubernetes")
+		assert.NoError(t, err)
+		assert.False(t, exists, tc.description)
 	}
 }
 

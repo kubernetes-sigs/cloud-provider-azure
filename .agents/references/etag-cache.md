@@ -36,7 +36,7 @@ entry so the next attempt fetches a fresh resource with a current ETag.
 
 | Resource | File | Functions |
 |----------|------|-----------|
-| Load Balancer | `pkg/provider/azure_loadbalancer_repo.go` | `CreateOrUpdateLB`, `CreateOrUpdateLBBackendPool`, `DeleteLBBackendPool` |
+| Load Balancer | `pkg/provider/azure_loadbalancer_repo.go` | `CreateOrUpdateLB`, `CreateOrUpdateLBBackendPool` |
 | Public IP | `pkg/provider/azure_publicip_repo.go` | `CreateOrUpdatePIP` |
 | Security Group | `pkg/provider/securitygroup/azure_securitygroup_repo.go` | `CreateOrUpdateSecurityGroup` |
 
@@ -60,7 +60,7 @@ invalidate B's cache after A's update succeeds.
 | External LB frontend IP config change | PIP cache (`pipCache`) | `pkg/provider/azure_loadbalancer.go` | After `reconcileLoadBalancer` updates an external LB with `fipChanged=true` |
 | VMSS VM instance updates | VMSS cache (`vmssCache`) | `pkg/provider/azure_vmss.go` | After batch VM updates in `ensureHostsInPool` and `ensureBackendPoolDeleted` |
 | VMSS pool update | VMSS cache (`vmssCache`) | `pkg/provider/azure_vmss.go` | After `ensureVMSSInPool` and `EnsureBackendPoolDeletedFromVMSets` |
-| Unused backend pool cleanup | LB cache (`lbCache`) | `pkg/provider/azure_loadbalancer_backendpool.go` | Invalidate after VM detachment attempts, refresh before deletion, then refresh after deletion so host reconciliation sees current pools and ETags |
+| Unused backend pool cleanup | LB cache (`lbCache`) | `pkg/provider/azure_loadbalancer_backendpool.go`, `pkg/provider/azure_loadbalancer_repo.go` | Invalidate and refresh after each VM detachment or pool deletion attempt, including failures, so host reconciliation sees current pools and ETags |
 | LB removal (`elbRemoved`) | PIP cache (full reinit) | `pkg/provider/azure_loadbalancer_repo.go` | Reinitializes `pipCache` entirely via `newPIPCache()` |
 
 **Pattern (LB → PIP):**

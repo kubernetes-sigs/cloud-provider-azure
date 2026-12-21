@@ -650,6 +650,16 @@ func TestCleanupUnusedBackendPools(t *testing.T) {
 				names = append(names, *bp.Name)
 			}
 			assert.Equal(t, []string{"cluster", "cluster-IPv6"}[:tc.wantPools], names)
+			if tc.stillAttached || tc.detachFail || tc.deleteFail || tc.shared {
+				hosts := NewMockBackendPool(ctrl)
+				az.LoadBalancerBackendPool = hosts
+				hosts.EXPECT().EnsureHostsInPool(gomock.Any(), &svc, gomock.Any(), ids[false], "", "cluster", "lb", gomock.Any())
+				if tc.shared {
+					hosts.EXPECT().EnsureHostsInPool(gomock.Any(), &svc, gomock.Any(), ids[true], "", "cluster", "lb", gomock.Any())
+				}
+				_, err = az.reconcileBackendPoolHosts(context.Background(), got, []*armnetwork.LoadBalancer{got}, &svc, nil, "cluster", "", ids)
+				assert.NoError(t, err)
+			}
 			if tc.wantPools == 1 {
 				// The pool is gone, so a second pass is a no-op.
 				again, err := az.cleanupUnusedBackendPools(context.Background(), "cluster", &svc, got, true, false)

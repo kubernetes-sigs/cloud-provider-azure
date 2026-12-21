@@ -2333,6 +2333,13 @@ func (az *Cloud) reconcileLoadBalancer(ctx context.Context, clusterName string, 
 		}
 	}
 
+	// Record persisted placement before cleanup or host reconciliation can fail.
+	// A retry won't see the same frontend or rule change. A flipped pass with
+	// no changes must not remove the service from the active set.
+	if fipChanged || (az.UseMultipleStandardLoadBalancers() && lbRulesChanged) {
+		az.reconcileMultipleStandardLoadBalancerConfigurationStatus(wantLb, serviceName, lbName)
+	}
+
 	// Remove obsolete pools only after Azure has persisted the rule changes.
 	// Host reconciliation must see the refreshed pools, including in multi-SLB mode.
 	// Cleanup is best-effort so that a stuck pool does not block host reconciliation;
@@ -2378,15 +2385,6 @@ func (az *Cloud) reconcileLoadBalancer(ctx context.Context, clusterName string, 
 		}
 	}
 
-	// Update multi-SLB ActiveServices tracking. Two signals indicate a real change:
-	//   - fipChanged: FIP added/removed (service is sole owner of its IP)
-	//   - lbRulesChanged: rules added/removed but FIP kept (shared-IP scenario)
-	// The "flipped" reconcile pass (wantLb=false for the opposite LB type)
-	// triggers neither, so it won't incorrectly remove the service.
-	if fipChanged || (az.UseMultipleStandardLoadBalancers() && lbRulesChanged) {
-		az.reconcileMultipleStandardLoadBalancerConfigurationStatus(wantLb, serviceName, lbName)
-	}
-
 	logger.V(2).Info("finished", "serviceName", serviceName, "lbName", lbName)
 	return lb, false, nil
 }
@@ -2402,6 +2400,7 @@ func (az *Cloud) reconcileBackendPoolHosts(
 ) (*armnetwork.LoadBalancer, error) {
 	var res *armnetwork.LoadBalancer
 	res = currentLB
+	v4, v6 := getIPFamiliesEnabled(service)
 	for _, lb := range lbs {
 		lb := lb
 		lbName := ptr.Deref(lb.Name, "")
@@ -2409,6 +2408,11 @@ func (az *Cloud) reconcileBackendPoolHosts(
 			for i, backendPool := range lb.Properties.BackendAddressPools {
 				isIPv6 := isBackendPoolIPv6(ptr.Deref(backendPool.Name, ""))
 				if strings.EqualFold(ptr.Deref(backendPool.Name, ""), az.getBackendPoolNameForService(service, clusterName, isIPv6)) {
+					// Don't undo a partial cleanup. A shared pool with a rule still needs hosts.
+					if ((isIPv6 && !v6) || (!isIPv6 && !v4)) &&
+						unusedBackendPool(lb, *backendPool.Name, lbBackendPoolIDs[isIPv6]) != nil {
+						continue
+					}
 					if err := az.LoadBalancerBackendPool.EnsureHostsInPool(
 						ctx,
 						service,

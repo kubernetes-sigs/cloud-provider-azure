@@ -1053,19 +1053,20 @@ func getPrimaryIPConfigFromVMSSNetworkConfig(config *armcompute.VirtualMachineSc
 				return ipConfig, nil
 			}
 		}
-	} else {
-		// For IPv6 or dualstack service, we need to pick the right IP configuration based on the cluster ip family
-		// IPv6 configuration is only supported as non-primary, so we need to fetch the ip configuration where the
-		// privateIPAddressVersion matches the clusterIP family
-		for idx := range ipConfigurations {
-			ipConfig := ipConfigurations[idx]
-			if ipConfig.Properties != nil && ipConfig.Properties.PrivateIPAddressVersion != nil && *ipConfig.Properties.PrivateIPAddressVersion == armcompute.IPVersionIPv6 {
-				return ipConfig, nil
-			}
-		}
+	} else if ipv6 := vmssIPv6Config(config); ipv6 != nil {
+		return ipv6, nil
 	}
 
 	return nil, fmt.Errorf("failed to find a primary IP configuration (IPv6=%t) for the VMSS VM or VMSS %q", isIPv6, resource)
+}
+
+func vmssIPv6Config(nic *armcompute.VirtualMachineScaleSetNetworkConfiguration) *armcompute.VirtualMachineScaleSetIPConfiguration {
+	for _, cfg := range nic.Properties.IPConfigurations {
+		if cfg != nil && cfg.Properties != nil && ptr.Deref(cfg.Properties.PrivateIPAddressVersion, "") == armcompute.IPVersionIPv6 {
+			return cfg
+		}
+	}
+	return nil
 }
 
 // EnsureHostInPool ensures the given VM's Primary NIC's Primary IP Configuration is
@@ -1887,6 +1888,10 @@ func (ss *ScaleSet) ensureBackendPoolDeletedFromVmssUniform(ctx context.Context,
 			}
 
 			handleBackendPool := func(backendPoolID string) bool {
+				// A Standard LB can span both IPv4-only and dual-stack scale sets.
+				if isBackendPoolIPv6(backendPoolID) && vmssIPv6Config(primaryNIC) == nil {
+					return true
+				}
 				primaryIPConfig, err := getPrimaryIPConfigFromVMSSNetworkConfig(primaryNIC, backendPoolID, ptr.Deref(vmss.Name, ""))
 				if err != nil {
 					logger.Error(err, "Failed to find the primary IP config from the VMSS's network config", "vmss", ptr.Deref(vmss.Name, ""))
@@ -2313,6 +2318,9 @@ func (ss *ScaleSet) EnsureBackendPoolDeletedFromVMSets(ctx context.Context, vmss
 		}
 		foundTotal := false
 		for _, backendPoolID := range backendPoolIDs {
+			if isBackendPoolIPv6(backendPoolID) && vmssIPv6Config(primaryNIC) == nil {
+				continue
+			}
 			found, err := deleteBackendPoolFromIPConfig("EnsureBackendPoolDeletedFromVMSets", backendPoolID, vmssName, primaryNIC)
 			if err != nil {
 				errors = append(errors, err)
