@@ -523,17 +523,21 @@ func (az *Cloud) isFIPIPv6(ctx context.Context, service *v1.Service, fip *armnet
 		if version != nil {
 			return *version == armnetwork.IPVersionIPv6, nil
 		}
-		if address != nil {
+		if ptr.Deref(address, "") != "" {
 			ip := net.ParseIP(*address)
 			if ip == nil {
 				return false, fmt.Errorf("invalid IP address for frontend %q", ptr.Deref(fip.Name, ""))
 			}
 			return ip.To4() == nil, nil
 		}
+		if props.Subnet != nil && props.PublicIPAddress == nil {
+			// Azure defaults a private frontend without an explicit version to IPv4.
+			return false, nil
+		}
 	}
 
-	// Unallocated frontends may only have a name. A single-stack IPv6
-	// frontend has no family suffix, and a subnet can itself end in -IPv6.
+	// A missing or unallocated public IP may not provide family metadata.
+	// Only a suffix added to the base frontend name identifies IPv6.
 	if fip != nil && managedResourceHasIPv6Suffix(ptr.Deref(fip.Name, "")) &&
 		!strings.EqualFold(*fip.Name, az.getDefaultFrontendIPConfigName(service)) {
 		return true, nil
@@ -543,15 +547,28 @@ func (az *Cloud) isFIPIPv6(ctx context.Context, service *v1.Service, fip *armnet
 	return v6 && !v4, nil
 }
 
+type frontendPIPKey struct{}
+
+// Only reuse family metadata within a single reconciliation. In particular,
+// don't cache mutable public IP objects across load balancer updates.
+type frontendPIPInfo struct {
+	version *armnetwork.IPVersion
+	address *string
+}
+
 func (az *Cloud) frontendPublicIPInfo(ctx context.Context, pip *armnetwork.PublicIPAddress) (*armnetwork.IPVersion, *string, error) {
 	if p := pip.Properties; p != nil && (p.PublicIPAddressVersion != nil || p.IPAddress != nil) {
 		return p.PublicIPAddressVersion, p.IPAddress, nil
 	}
-	// Only a full ARM reference identifies the resource group to query.
-	if pip.ID == nil || !strings.Contains(*pip.ID, "/") {
-		return nil, nil, nil
+	id := strings.ToLower(ptr.Deref(pip.ID, ""))
+	cache, _ := ctx.Value(frontendPIPKey{}).(*sync.Map)
+	if cache != nil {
+		if cached, ok := cache.Load(id); ok {
+			info := cached.(frontendPIPInfo)
+			return info.version, info.address, nil
+		}
 	}
-	rg, err := getPIPRGFromID(strings.ToLower(*pip.ID))
+	rg, err := getPIPRGFromID(id)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -563,10 +580,14 @@ func (az *Cloud) frontendPublicIPInfo(ctx context.Context, pip *armnetwork.Publi
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving frontend public IP %q: %w", name, err)
 	}
-	if !found || resolved.Properties == nil {
-		return nil, nil, nil
+	var info frontendPIPInfo
+	if found && resolved.Properties != nil {
+		info = frontendPIPInfo{resolved.Properties.PublicIPAddressVersion, resolved.Properties.IPAddress}
 	}
-	return resolved.Properties.PublicIPAddressVersion, resolved.Properties.IPAddress, nil
+	if cache != nil {
+		cache.Store(id, info)
+	}
+	return info.version, info.address, nil
 }
 
 // getResourceIDPrefix returns a substring from the provided one between beginning and the last "/".

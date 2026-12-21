@@ -333,7 +333,7 @@ func setMockLBsDualStack(az *Cloud, expectedLBs *[]*armnetwork.LoadBalancer, svc
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
 					PrivateIPAddressVersion:   to.Ptr(armnetwork.IPVersionIPv4),
-					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf("testCluster-a%s%d", fullServiceName, serviceIndex))},
+					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf(rgprefix+"/providers/Microsoft.Network/publicIPAddresses/testCluster-a%s%d", fullServiceName, serviceIndex))},
 				},
 			},
 			{
@@ -342,7 +342,7 @@ func setMockLBsDualStack(az *Cloud, expectedLBs *[]*armnetwork.LoadBalancer, svc
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
 					PrivateIPAddressVersion:   to.Ptr(armnetwork.IPVersionIPv6),
-					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf("testCluster-a%s%d-IPv6", fullServiceName, serviceIndex))},
+					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf(rgprefix+"/providers/Microsoft.Network/publicIPAddresses/testCluster-a%s%d-IPv6", fullServiceName, serviceIndex))},
 				},
 			},
 		}
@@ -371,7 +371,7 @@ func setMockLBsDualStack(az *Cloud, expectedLBs *[]*armnetwork.LoadBalancer, svc
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
 					PrivateIPAddressVersion:   to.Ptr(armnetwork.IPVersionIPv4),
-					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf("testCluster-a%s%d", fullServiceName, serviceIndex))},
+					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf(rgprefix+"/providers/Microsoft.Network/publicIPAddresses/testCluster-a%s%d", fullServiceName, serviceIndex))},
 				},
 			},
 			{
@@ -380,7 +380,7 @@ func setMockLBsDualStack(az *Cloud, expectedLBs *[]*armnetwork.LoadBalancer, svc
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
 					PrivateIPAddressVersion:   to.Ptr(armnetwork.IPVersionIPv6),
-					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf("testCluster-a%s%d-IPv6", fullServiceName, serviceIndex))},
+					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf(rgprefix+"/providers/Microsoft.Network/publicIPAddresses/testCluster-a%s%d-IPv6", fullServiceName, serviceIndex))},
 				},
 			},
 		}
@@ -442,7 +442,7 @@ func setMockLBs(az *Cloud, expectedLBs *[]*armnetwork.LoadBalancer, svcName stri
 				ID:   ptr.To("fip"),
 				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
-					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf("testCluster-a%s%d", fullServiceName, serviceIndex))},
+					PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf(rgprefix+"/providers/Microsoft.Network/publicIPAddresses/testCluster-a%s%d", fullServiceName, serviceIndex))},
 					PrivateIPAddressVersion:   to.Ptr(armnetwork.IPVersionIPv4),
 				},
 			},
@@ -462,7 +462,7 @@ func setMockLBs(az *Cloud, expectedLBs *[]*armnetwork.LoadBalancer, svcName stri
 			ID:   ptr.To("fip"),
 			Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
 				PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
-				PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf("testCluster-a%s%d", fullServiceName, serviceIndex))},
+				PublicIPAddress:           &armnetwork.PublicIPAddress{ID: ptr.To(fmt.Sprintf(rgprefix+"/providers/Microsoft.Network/publicIPAddresses/testCluster-a%s%d", fullServiceName, serviceIndex))},
 				PrivateIPAddressVersion:   to.Ptr(armnetwork.IPVersionIPv4),
 			},
 		}
@@ -534,9 +534,6 @@ func TestReconcileLoadBalancerAddServicesOnMultipleSubnets(t *testing.T) {
 		return false, false, lb, nil
 	}).AnyTimes()
 	mockLBBackendPool.EXPECT().EnsureHostsInPool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-
-	mockPLSRepo := az.plsRepo.(*privatelinkservice.MockRepository)
-	mockPLSRepo.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&armnetwork.PrivateLinkService{ID: to.Ptr(consts.PrivateLinkServiceNotExistID)}, nil)
 
 	// svc1 is using LB without "-internal" suffix
 	lb, _, err := az.reconcileLoadBalancer(context.TODO(), testClusterName, &svc1, clusterResources.nodes, true /* wantLb */)

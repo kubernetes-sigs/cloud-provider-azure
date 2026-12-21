@@ -28,6 +28,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -135,6 +136,7 @@ func getPublicIPDomainNameLabel(service *v1.Service) (string, bool) {
 
 // reconcileService reconcile the LoadBalancer service. It returns LoadBalancerStatus on success.
 func (az *Cloud) reconcileService(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
+	ctx = context.WithValue(ctx, frontendPIPKey{}, &sync.Map{})
 	logger := log.FromContextOrBackground(ctx).WithName("reconcileService")
 
 	logger.V(2).Info("Start reconciling Service", "lb", az.GetLoadBalancerName(ctx, clusterName, service))
@@ -173,7 +175,11 @@ func (az *Cloud) reconcileService(ctx context.Context, clusterName string, servi
 		}
 	}
 
-	updateService := updateServiceLoadBalancerIPs(service, lbIPsPrimaryPIPs)
+	resolvedService, err := az.retainIPv6PublicIP(ctx, clusterName, service, fipConfigs)
+	if err != nil {
+		return nil, err
+	}
+	updateService := updateServiceLoadBalancerIPs(resolvedService, lbIPsPrimaryPIPs)
 	flippedService := flipServiceInternalAnnotation(updateService)
 	if _, _, err := az.reconcileLoadBalancer(ctx, clusterName, flippedService, nil, false /* wantLb */); err != nil {
 		logger.Error(err, "Failed to reconcile flipped LoadBalancer")
@@ -1359,6 +1365,57 @@ func (az *Cloud) validateAdditionalPublicIPs(ctx context.Context, clusterName st
 	return nil
 }
 
+// A dual-stack Service's unsuffixed PIP belongs to IPv4. Keep the attached
+// generated IPv6 PIP on downgrade and on subsequent IPv6-only reconciliations.
+func (az *Cloud) retainIPv6PublicIP(ctx context.Context, clusterName string, service *v1.Service, configs []*armnetwork.FrontendIPConfiguration) (*v1.Service, error) {
+	v4, v6 := getIPFamiliesEnabled(service)
+	if v4 || !v6 || requiresInternalLoadBalancer(service) || getServicePIPName(service, true) != "" ||
+		getServiceLoadBalancerIP(service, true) != "" || getServicePIPPrefixID(service, true) != "" {
+		return service, nil
+	}
+	base, err := az.getPublicIPName(clusterName, service, true)
+	if err != nil {
+		return nil, err
+	}
+	name := getResourceByIPFamily(base, true, true)
+	frontend := az.getDefaultFrontendIPConfigName(service)
+	dualFrontend := getResourceByIPFamily(frontend, true, true)
+	for _, fip := range configs {
+		if fip == nil || fip.Properties == nil || fip.Properties.PublicIPAddress == nil {
+			continue
+		}
+		fipName := ptr.Deref(fip.Name, "")
+		if !strings.EqualFold(fipName, frontend) && !strings.EqualFold(fipName, dualFrontend) {
+			continue
+		}
+		id := strings.ToLower(ptr.Deref(fip.Properties.PublicIPAddress.ID, ""))
+		if !strings.HasSuffix(id, "/"+strings.ToLower(name)) {
+			continue
+		}
+		rg, err := getPIPRGFromID(id)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(rg, az.getPublicIPAddressResourceGroup(service)) {
+			continue
+		}
+		ipv6, err := az.isFIPIPv6(ctx, service, fip, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !ipv6 {
+			return nil, fmt.Errorf("expected IPv6 public IP %q for frontend %q", name, fipName)
+		}
+		resolved := service.DeepCopy()
+		if resolved.Annotations == nil {
+			resolved.Annotations = make(map[string]string)
+		}
+		resolved.Annotations[consts.ServiceAnnotationPIPNameDualStack[true]] = name
+		return resolved, nil
+	}
+	return service, nil
+}
+
 func (az *Cloud) determinePublicIPName(ctx context.Context, clusterName string, service *v1.Service, isIPv6 bool) (string, bool, error) {
 	if name := getServicePIPName(service, isIPv6); name != "" {
 		return name, true, nil
@@ -2104,6 +2161,9 @@ func (az *Cloud) reconcileMultipleStandardLoadBalancerConfigurations(
 // This entails adding rules/probes for expected Ports and removing stale rules/ports.
 // nodes only used if wantLb is true
 func (az *Cloud) reconcileLoadBalancer(ctx context.Context, clusterName string, service *v1.Service, nodes []*v1.Node, wantLb bool) (*armnetwork.LoadBalancer, bool /*needRetry*/, error) {
+	if ctx.Value(frontendPIPKey{}) == nil {
+		ctx = context.WithValue(ctx, frontendPIPKey{}, &sync.Map{})
+	}
 	logger := log.FromContextOrBackground(ctx).WithName("reconcileLoadBalancer")
 	isBackendPoolPreConfigured := az.isBackendPoolPreConfigured(service)
 	serviceName := getServiceName(service)
@@ -3035,7 +3095,7 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 	var newConfigs []*armnetwork.FrontendIPConfiguration
 	var toDeleteConfigs []*armnetwork.FrontendIPConfiguration
 	if lb.Properties.FrontendIPConfigurations != nil {
-		newConfigs = lb.Properties.FrontendIPConfigurations
+		newConfigs = slices.Clone(lb.Properties.FrontendIPConfigurations)
 	}
 
 	var ownedFIPConfigs []*armnetwork.FrontendIPConfiguration
@@ -3098,6 +3158,10 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 			}
 		}
 
+		service, err = az.retainIPv6PublicIP(ctx, clusterName, service, newConfigs)
+		if err != nil {
+			return nil, nil, false, err
+		}
 		v4Enabled, v6Enabled := getIPFamiliesEnabled(service)
 		for i := len(newConfigs) - 1; i >= 0; i-- {
 			config := newConfigs[i]
@@ -3111,7 +3175,8 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 			if err != nil {
 				return nil, toDeleteConfigs, false, err
 			}
-			isFipChanged := primary && ((isIPv6 && !v6Enabled) || (!isIPv6 && !v4Enabled))
+			obsolete := primary && ((isIPv6 && !v6Enabled) || (!isIPv6 && !v4Enabled))
+			isFipChanged := obsolete
 			if !isFipChanged {
 				isFipChanged, err = az.isFrontendIPChanged(ctx, clusterName, config, service, lbFrontendIPConfigNames[isIPv6], subnet)
 				if err != nil {
@@ -3119,6 +3184,15 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 				}
 			}
 			if isFipChanged {
+				if obsolete || (primary && !strings.EqualFold(ptr.Deref(config.Name, ""), lbFrontendIPConfigNames[isIPv6])) {
+					unsafe, err := az.isFrontendIPConfigUnsafeToDelete(lb, service, config.ID)
+					if err != nil {
+						return nil, toDeleteConfigs, false, err
+					}
+					if unsafe {
+						return nil, toDeleteConfigs, false, fmt.Errorf("cannot replace frontend %q while other resources reference it", *config.Name)
+					}
+				}
 				logger.V(2).Info("dropping", "service", serviceName, "wantLb", wantLb, "config", *config.Name)
 				toDeleteConfigs = append(toDeleteConfigs, newConfigs[i])
 				newConfigs = append(newConfigs[:i], newConfigs[i+1:]...)
@@ -3198,6 +3272,13 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 
 			if isInternal {
 				previousZone, replaced := previousZones[isIPv6]
+				// Azure identifies the frontend by name, even if its family changes.
+				for _, old := range toDeleteConfigs {
+					if strings.EqualFold(*old.Name, *newConfig.Name) {
+						previousZone, replaced = old.Zones, true
+						break
+					}
+				}
 				if err := az.getFrontendZones(ctx, newConfig, previousZone, replaced, serviceName, lbFrontendIPConfigNames[isIPv6]); err != nil {
 					logger.Error(err, "failed to getFrontendZones", "service", serviceName, "wantLb", wantLb)
 					return err

@@ -1519,6 +1519,14 @@ func TestGetResourceByIPFamily(t *testing.T) {
 	}
 }
 
+func TestFrontendIPInvalidPublicIPReference(t *testing.T) {
+	az := GetTestCloud(gomock.NewController(t))
+	for _, id := range []*string{nil, ptr.To("not-an-arm-id")} {
+		_, _, err := az.frontendPublicIPInfo(context.Background(), &armnetwork.PublicIPAddress{ID: id})
+		assert.ErrorContains(t, err, "failed to extract resource group")
+	}
+}
+
 func TestIsFIPIPv6(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1593,6 +1601,26 @@ func TestIsFIPIPv6(t *testing.T) {
 					}},
 				},
 			},
+		},
+		{
+			desc: "subnet without allocated IP defaults to IPv4 during IPv6-only downgrade",
+			svc:  v1.Service{Spec: v1.ServiceSpec{IPFamilies: []v1.IPFamily{v1.IPv6Protocol}}},
+			fip: &armnetwork.FrontendIPConfiguration{
+				Name:       ptr.To("atest"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{Subnet: &armnetwork.Subnet{}},
+			},
+			expectedIsIPv6: false,
+		},
+		{
+			desc: "unallocated public IP falls back to the managed suffix",
+			svc:  v1.Service{Spec: v1.ServiceSpec{IPFamilies: []v1.IPFamily{v1.IPv4Protocol}}},
+			fip: &armnetwork.FrontendIPConfiguration{
+				Name: ptr.To("atest-IPv6"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
+					PublicIPAddress: &armnetwork.PublicIPAddress{Properties: &armnetwork.PublicIPAddressPropertiesFormat{IPAddress: ptr.To("")}},
+				},
+			},
+			expectedIsIPv6: true,
 		},
 		{
 			desc: "empty ip families",
