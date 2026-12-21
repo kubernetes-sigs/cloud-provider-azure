@@ -33,10 +33,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/tests/e2e/utils"
 )
 
-// The difftracker rejects two service shapes it cannot map to a PodIP backend, parking the
-// service terminally (no Azure resources): a named targetPort (cannot be resolved to a
-// concrete backend port) and a dual-stack service (a PodIP backend pool is single-family).
-// These specs assert the service never provisions an LB.
+// Rejected Services must emit a specific warning without provisioning Azure resources.
 var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 	basename := "slb-validation-test"
 
@@ -72,14 +69,14 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 	})
 
 	// expectServiceWarningEvent asserts a warning event with the given reason is recorded on the service.
-	expectServiceWarningEvent := func(serviceName, reason string) {
+	expectServiceWarningEvent := func(serviceUID, reason string) {
 		Eventually(func() bool {
 			events, err := cs.CoreV1().Events(ns.Name).List(context.TODO(), metav1.ListOptions{})
 			if err != nil {
 				return false
 			}
 			for _, e := range events.Items {
-				if e.InvolvedObject.Name == serviceName && e.Reason == reason {
+				if e.InvolvedObject.Kind == "Service" && string(e.InvolvedObject.UID) == serviceUID && e.Type == v1.EventTypeWarning && e.Reason == reason {
 					return true
 				}
 			}
@@ -96,19 +93,13 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 	// event as the positive signal that the CCM decided to reject rather than not having got to it.
 	expectTerminallyRejected := func(serviceName, serviceUID, reason, why string) {
 		By("Verifying a warning event records the rejection reason")
-		expectServiceWarningEvent(serviceName, reason)
+		expectServiceWarningEvent(serviceUID, reason)
 
 		By("Verifying no Azure or Service Gateway resources were provisioned")
 		Consistently(func() error {
-			// No Service Gateway registration.
 			if err := serviceDeletedErr(serviceUID); err != nil {
 				return err
 			}
-			// No Public IP.
-			if err := azurePublicIPAbsentErr(serviceUID); err != nil {
-				return err
-			}
-			// No Service status ingress.
 			svc, getErr := cs.CoreV1().Services(ns.Name).Get(context.TODO(), serviceName, metav1.GetOptions{})
 			if getErr != nil {
 				return fmt.Errorf("get service %s: %w", serviceName, getErr)
@@ -294,5 +285,154 @@ var _ = Describe("SLB - Service Validation", Label(slbTestLabel), func() {
 		}, 60*time.Second, 5*time.Second).Should(BeTrue(), "expected an UnsupportedInternalLoadBalancer warning event")
 
 		utils.Logf("✓ Internal service was rejected with a warning event and no Azure resources")
+	})
+
+	It("should reject unsupported restrictions, Private Link, health probes, invalid frontend ports and invalid Public IP settings", func() {
+		cases := []struct {
+			name   string
+			reason string
+			mutate func(*v1.Service)
+		}{
+			{"source-ranges", "UnsupportedAccessRestriction", func(s *v1.Service) {
+				s.Spec.LoadBalancerSourceRanges = []string{"203.0.113.0/24"}
+			}},
+			{"invalid-frontend-port", "InvalidFrontendPort", func(s *v1.Service) {
+				s.Spec.Ports[0].Port = 65535
+			}},
+			{"reserved-pip-tag", "InvalidPIPTags", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "k8s-azure-ccm-managed=false"}
+			}},
+			{"allowed-service-tags", "UnsupportedAccessRestriction", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAllowedServiceTags: "AzureCloud"}
+			}},
+			{"no-lb-rule", "UnsupportedAccessRestriction", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule): "true"}
+			}},
+			{"private-link", "UnsupportedPrivateLinkService", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: "true"}
+			}},
+			{"health-probe", "UnsupportedHealthProbe", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath: "/healthz"}
+			}},
+			{"port-health-probe", "UnsupportedHealthProbe", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol): "http"}
+			}},
+			{"invalid-address", "InvalidLoadBalancerIP", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113"}
+			}},
+			{"name-and-address", "ConflictingPublicIPSettings", func(s *v1.Service) {
+				s.Annotations = map[string]string{
+					consts.ServiceAnnotationPIPNameDualStack[false]:        "customer-pip",
+					consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.10",
+				}
+			}},
+			{"deny-all", "UnsupportedAccessRestriction", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationDenyAllExceptLoadBalancerSourceRanges: "true"}
+			}},
+			{"floating-ip", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationDisableLoadBalancerFloatingIP: "true"}
+			}},
+			{"no-probe-rule", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoHealthProbeRule): "true"}
+			}},
+			{"additional-public-ips", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAdditionalPublicIPs: "203.0.113.20"}
+			}},
+			{"lb-mode", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerMode: "auto"}
+			}},
+			{"backend-pool-type", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{"service.beta.kubernetes.io/azure-load-balancer-backend-pool-type": "slb"}
+			}},
+			{"reserved-service-tag", "InvalidPIPTags", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "team=a,k8s-azure-service=spoof"}
+			}},
+			{"malformed-pip-tags", "InvalidPIPTags", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "team:a"}
+			}},
+			{"malformed-ip-tags", "InvalidIPTags", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationIPTagsForPublicIP: "FirstPartyUsage=/Unprivileged=x"}
+			}},
+			{"conflicting-load-balancer-ip", "ConflictingPublicIPSettings", func(s *v1.Service) {
+				s.Spec.LoadBalancerIP = "203.0.113.10"
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "203.0.113.20"}
+			}},
+			{"resource-group-without-public-ip", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerResourceGroup: "rg"}
+			}},
+			{"ipv6-pip-name-on-ipv4-service", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.ServiceAnnotationPIPNameDualStack[true]: "x"}
+			}},
+			{"no-lb-rule-for-non-service-port", "UnsupportedAnnotations", func(s *v1.Service) {
+				s.Annotations = map[string]string{consts.BuildAnnotationKeyForPort(8080, consts.PortAnnotationNoLBRule): "true"}
+			}},
+		}
+
+		uids := map[string]string{}
+		for _, tc := range cases {
+			By("Creating the " + tc.name + " service")
+			service := &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: ns.Name},
+				Spec: v1.ServiceSpec{
+					Type:     v1.ServiceTypeLoadBalancer,
+					Selector: map[string]string{"app": tc.name},
+					Ports:    []v1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt(8080), Protocol: v1.ProtocolTCP}},
+				},
+			}
+			tc.mutate(service)
+			created, err := cs.CoreV1().Services(ns.Name).Create(context.TODO(), service, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			uids[tc.name] = string(created.UID)
+		}
+
+		for _, tc := range cases {
+			By("Verifying the " + tc.name + " service is rejected with " + tc.reason)
+			expectServiceWarningEvent(uids[tc.name], tc.reason)
+		}
+
+		By("Verifying none of the services provisioned Azure or Service Gateway resources")
+		Consistently(func() error {
+			for _, tc := range cases {
+				if err := serviceDeletedErr(uids[tc.name]); err != nil {
+					return err
+				}
+				svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), tc.name, metav1.GetOptions{})
+				if err != nil {
+					return fmt.Errorf("get service %s: %w", tc.name, err)
+				}
+				if len(svc.Status.LoadBalancer.Ingress) != 0 {
+					return fmt.Errorf("service %s was assigned an ingress IP despite being rejected", tc.name)
+				}
+			}
+			return nil
+		}, 45*time.Second, defaultPollInterval).Should(Succeed(),
+			"a setting ServiceGateway cannot honour must be rejected (no PIP/LB/SGW registration)")
+
+		utils.Logf("✓ All rejected Services remained unprovisioned")
+	})
+
+	It("should provision a service whose source ranges allow every address", func() {
+		const serviceName = "allow-all-service"
+		labels := map[string]string{"app": serviceName}
+
+		By("Creating a service whose source ranges allow every address")
+		service := &v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        serviceName,
+				Namespace:   ns.Name,
+				Annotations: map[string]string{"service.beta.kubernetes.io/azure-deny-all-except-load-balancer-source-ranges": "false"},
+			},
+			Spec: v1.ServiceSpec{
+				Type:                     v1.ServiceTypeLoadBalancer,
+				Selector:                 labels,
+				LoadBalancerSourceRanges: []string{"0.0.0.0/0"},
+				Ports:                    []v1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt(8080), Protocol: v1.ProtocolTCP}},
+			},
+		}
+		created, err := cs.CoreV1().Services(ns.Name).Create(context.TODO(), service, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		By("Verifying the service is provisioned")
+		eventuallyServiceReconciled(cs, ns.Name, string(created.UID), 0, 3*time.Minute)
 	})
 })

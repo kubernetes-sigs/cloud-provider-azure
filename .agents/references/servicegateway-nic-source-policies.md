@@ -18,8 +18,10 @@ uncertain SGW publications retain their protection until withdrawal is confirmed
 Owned orphan NSGs are swept during initialization. There is no periodic NSG
 inventory or orphan polling; interrupted cleanup is repeated by the next startup.
 Accepted policies and LB-port obligations belong to the shared Service operation
-record. Active requests use its existing `InFlightConfig`; only recovered or
-retired-attempt ports need separate retention. Detailed Node/NIC models, current
+record. The worker and completion callback use the dispatched `InFlightConfig`
+to distinguish IP-only updates from LB updates. A metadata-only failure retries
+the IP without adding retained ports or rewriting the LB. Previously retained
+ports still require LB reconciliation, even after a revert. Detailed Node/NIC models, current
 rules, and protection confirmations are pass-local. Publication owner identity
 and its drain obligation belong to the existing location record, not another
 Node or alias index. A replacement owner cannot inherit publication or LB-update
@@ -91,12 +93,133 @@ Node Ready-only changes do not request NSG work.
 Unexpected custom rules on an owned NSG are rejected, not merged or overwritten.
 Service policy retirement uses the existing `DeleteService` path and startup
 recovery, not a separate Service informer handler.
-No additional feature flag controls source filtering; an absent annotation adds
-no SGW restriction. Initial work is queued before the existing workers start.
-Generic startup Service reconciliation and ownership/admission diagnostics retain
-their baseline implementations. A feature extension seeds registered inbound
-Services through ordinary `AddService`, fills operation metadata, and reuses the
-already fetched LB models as retained port observations. While LastAppliedConfig is
+No additional feature flag controls source filtering. An absent
+`azure-allowed-ip-ranges` adds no SGW restriction; empty or malformed values
+produce `InvalidAllowedIPRanges`. Initial work is queued before the existing workers start.
+
+SGW admits single-stack public Services with numeric TCP/UDP target ports.
+Azure LB rules allow a Service `port` of 1-65534 and a `targetPort` of 1-65535.
+An omitted `targetPort` defaults to `port`. At startup and runtime, SGW rejects
+an invalid mapping with `InvalidFrontendPort` or `InvalidBackendPort` before
+applying source changes or publishing deferred ingress.
+Kubernetes handles Service selectors, NodePort allocation and endpoint readiness.
+Both external traffic policies use Ready pod IPs. SGW accepts the TCP idle
+timeout, but not ClientIP affinity, internal LBs or restrictive legacy source
+ranges. Unused `service.beta.kubernetes.io/azure-*` and `port_*` keys produce
+one `UnsupportedAnnotations` warning listing the keys to remove. For example,
+`port_80_no_lb_rule=false` is a no-op only if 80 is a Service port.
+
+Before accepting ports or sources, SGW checks the Service's Public IP selector
+and requested IP tags against the observed binding on its operation. A different
+IP, resource group or prefix, or a forbidden IP tag change rejects the whole
+edit; endpoint changes still use the accepted configuration. When a resource
+edit can reapply explicit IP tags, SGW checks the current tags even if the tag
+annotation is unchanged. A registered Service with a confirmed managed IP needs
+only an IP read for this check. Unchanged resyncs and source-only changes reuse
+known tags. The worker refreshes them even when the annotation is omitted;
+an unconfirmed IP read or write invalidates the tags, not the allocation.
+After an uncertain create, SGW checks the LB and the managed default before
+accepting a changed selector or new prefix. Even without an LB, a verified
+allocation rules out a different IP until the allocation is gone. Selecting
+that same IP by name or address in its resource group is valid. A detached
+address is never published as ingress. Each inbound create dispatch advances
+`frontendAttempt` on the operation. A read that overlaps a newer attempt cannot
+authorize a policy change, even if a port edit reset the retry count.
+Private Link creation and global or per-port LB health probes also reject the
+whole edit at startup and runtime. Use pod readiness probes for backend readiness.
+An explicit name or address requires an existing IP. Only the generated,
+CCM-marked default is managed; a referenced IP is never tagged or deleted.
+Even an empty `azure-pip-tags` annotation requests metadata on a referenced IP.
+Removing the key lets SGW retry creation without another Service edit.
+IPv6 Services use the plain name or prefix only without an IPv6-specific value.
+The Service resource-group annotation applies to an explicit IP selection,
+not to the LB. A missing IP (`PublicIPNotFound`) or a busy IP
+(`SharedPublicIPNotSupported`) is retried without allocating a fallback.
+On a managed default, omitting DNS or IP tags preserves them; empty values
+request removal. Changes to existing IP tags require
+`enableIPTagMutationForExistingPublicIP`, no prefix and only a
+`FirstPartyUsage` difference. Removing the prefix annotation retains the allocation.
+Before accepting a managed IP write, SGW checks the returned resource's identity,
+ownership, settled static allocation, family, attachment, prefix and requested
+metadata. An unrelated tag change does not invalidate the result. An incomplete
+or conflicting response retries before LB or status changes. A retry that needs
+no metadata write must still verify the allocation returned by the IP read.
+
+For every inbound LB write, SGW checks the returned LB identity, settled public
+frontend, Public IP reference, protocol and port pairs, and idle timeout against
+the dispatched request. Rule order does not matter. A missing or contradictory
+response retries without advancing the applied configuration or retiring the
+previous backend ports. On first creation, registration and ingress publication
+wait for confirmation. This check uses the write result, not another LB read.
+
+Ingress publication and withdrawal read the Service from the API server, check
+its UID and update status with its resource version. A conflict repeats the read
+and merge to preserve concurrent changes. A cached address cannot suppress an
+update when the live Service is missing that address.
+
+A failed LB identifies a possible repair target, not a serving frontend.
+Startup and resync can queue repair for a finalized Service when the canonical
+LB and a settled IP agree with the selector, ownership and any same-family
+ingress. Only a failed LB may still be missing the IP attachment. The worker
+checks the current Service and allocation again, then uses the normal NIC
+preparation gate: unchanged backend ports or no published backends need no
+new preparation. Required protection must still cover every published or
+possibly published backend. The repair PUT uses the observed LB ETag.
+The operation retains the pending IP across retries, including after an
+ambiguous first create. Repair also requires confirmation of the same IP
+attachment and a current Service and operation. A failed model cannot restore
+ingress, establish applied ports or recover a rejected policy. Initial sync waits
+for active writes, not for the backoff of a pending attachment. The existing
+Service worker schedules the retry.
+
+Deletion rechecks the LB for a pending allocation. It retains a discovered
+reference on the operation so a retry after the LB disappears cannot fall
+back to cleaning up the generated IP. A previously confirmed address remains
+available for withdrawal if a repair times out. A failed status update also
+retains the last address matched on both the owned IP and the live Service,
+including after a restart. If a fresh read omits or contradicts that address
+and the same Service UID still advertises it, retry without releasing the IP
+or removing the finalizer.
+Only the fresh read supplies the address to withdraw and the ETag for deletion.
+A pending-only allocation is not evidence of prior ingress. Withdrawal compares
+addresses in canonical form so equivalent IPv6 spellings match.
+Unrelated ingress entries keep their original contents.
+If startup rejected a desired Service before registration, deletion or retype
+still queues cleanup when the Service carries the SGW finalizer. Without that
+finalizer, a desired-only entry is removed without provisioning or Azure cleanup.
+For a detached reference without a confirmed address, check the Service UID
+and status directly with the API server on each attempt. Proceed only if the
+original Service is gone or has no IP ingress. Never delete the referenced IP.
+Startup matches each settled frontend to its Public IP by full network-subscription
+ARM ID. It reuses the listed resources and reads out-of-group IPs by ID. Status
+and NIC policy recovery use the same observation. If a Service with the SGW
+finalizer selects an IP but the list lacks its generated default, startup
+checks that default by name. A retried create checks again before attaching
+a reference because a timed-out allocation can complete late. If startup kept
+a Service in desired state without an operation, resync verifies the frontend again before
+accepting the request. Rejected updates recover serving ports
+and prior policy from the LB, published addresses and observed NIC rules, not
+from the rejected Service spec.
+
+If startup cannot verify the IP of a registered Service with published backends,
+SGW keeps the observed frontend identity, family, port mappings and source policy
+separate from the serving operation. Draining the last backend does not discard
+that evidence. A Service controller retry must confirm the same settled LB rules
+and attached IP, then check that the live Service still has the same UID and a
+rejected request. Recovery wakes the locations worker, not the LB worker. New
+endpoints still wait for normal NIC preparation. An accepted correction or
+deletion discards the saved evidence.
+
+If that recovery finds no ingress for the serving IP family, the operation
+records `ingressPending` separately from `LastAppliedConfig`. Rejected edits
+do not publish the address. The first valid correction, even a revert or a
+source-only change, verifies the serving LB, IP and live Service before
+restoring missing ingress. A failed LB must be repaired first. The Service
+controller retries status failures without repeating a successful LB write.
+Deletion cancels pending publication.
+
+Startup seeds registered inbound Services through ordinary `AddService` and
+reuses the fetched LB models as retained port observations. While LastAppliedConfig is
 unknown, a context-bound live LB read in `Succeeded` provisioning state supplies
 the actual baseline once per Service per pass; unfinished responses, historical
 rules or attempted ports do not replace that read.

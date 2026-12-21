@@ -2961,6 +2961,38 @@ func TestInitializeCloudFromConfig(t *testing.T) {
 			assert.Equal(t, failingCall+1, calls, "no client factory is built after a failure")
 		})
 	}
+
+	for name, byoLB := range map[string]func(*providerconfig.Config){
+		"loadBalancerName":                          func(c *providerconfig.Config) { c.LoadBalancerName = "byo-lb" },
+		"loadBalancerResourceGroup":                 func(c *providerconfig.Config) { c.LoadBalancerResourceGroup = "byo-rg" },
+		"preConfiguredBackendPoolLoadBalancerTypes": func(c *providerconfig.Config) { c.PreConfiguredBackendPoolLoadBalancerTypes = "all" },
+	} {
+		t.Run("only ServiceGateway rejects "+name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			az := GetTestCloud(ctrl)
+			zoneMock := az.zoneRepo.(*zone.MockRepository)
+			zoneMock.EXPECT().ListZones(gomock.Any()).Return(map[string][]string{"eastus": {"1", "2", "3"}}, nil).AnyTimes()
+
+			azureconfig := providerconfig.Config{
+				ServiceGatewayEnabled:                    true,
+				LoadBalancerSKU:                          consts.LoadBalancerSKUService,
+				LoadBalancerBackendPoolConfigurationType: consts.LoadBalancerBackendPoolConfigurationTypePodIP,
+			}
+			byoLB(&azureconfig)
+			err := az.InitializeCloudFromConfig(context.Background(), &azureconfig, false, false)
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "ServiceGateway")
+				assert.Regexp(t, name+`="[^"]+"`, err.Error())
+			}
+
+			classic := GetTestCloud(ctrl)
+			classic.zoneRepo.(*zone.MockRepository).EXPECT().ListZones(gomock.Any()).Return(map[string][]string{"eastus": {"1"}}, nil).AnyTimes()
+			var classicConfig providerconfig.Config
+			byoLB(&classicConfig)
+			assert.NoError(t, classic.InitializeCloudFromConfig(context.Background(), &classicConfig, false, false))
+		})
+	}
 }
 
 type extraPolicy struct{}

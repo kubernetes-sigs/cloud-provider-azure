@@ -18,7 +18,9 @@ package difftracker
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,6 +126,18 @@ type InboundConfig struct {
 	// AllowedIPRanges is nil when the Service has no source policy.
 	AllowedIPRanges      []netip.Prefix
 	InvalidAllowedRanges string
+
+	PIPTags map[string]string
+	// Nil preserves existing IP tags; an explicit empty map clears them.
+	IPTags map[string]string
+	// DNSLabel is the azure-dns-label-name annotation; nil when absent, "" removes the label.
+	DNSLabel    *string
+	PIPPrefixID string
+	// PIPName and LoadBalancerIP select an existing Public IP, never a name to create.
+	PIPName        string
+	LoadBalancerIP string
+	// PIPResourceGroup is where PIPName or LoadBalancerIP is looked up; empty means the cluster resource group.
+	PIPResourceGroup string
 }
 
 // OutboundConfig contains NAT Gateway configuration for outbound services
@@ -138,18 +152,50 @@ type OutboundConfig struct {
 	IPFamilies []string
 }
 
-// Equals returns true if two InboundConfigs describe the same desired LB shape.
-// Used by UpdateService to short-circuit no-op reconciles.
-// Comparison is order-sensitive for FrontendPorts/BackendPorts because the
-// position of a port determines its pairing with a backend port in
-// buildInboundServiceResources.
+// Equals returns true if two InboundConfigs describe the same desired LB shape and Public IP settings.
 func (c *InboundConfig) Equals(other *InboundConfig) bool {
-	if c == nil && other == nil {
-		return true
-	}
 	if c == nil || other == nil {
-		return false
+		return c == other
 	}
+	return c.samePublicIPSelector(other) && c.sameSettings(other)
+}
+
+func (c *InboundConfig) sameSettings(other *InboundConfig) bool {
+	return c.sameLoadBalancer(other) &&
+		(c.PIPTags == nil) == (other.PIPTags == nil) && maps.Equal(c.PIPTags, other.PIPTags) &&
+		(c.IPTags == nil) == (other.IPTags == nil) && maps.Equal(c.IPTags, other.IPTags) &&
+		strPtrEqual(c.DNSLabel, other.DNSLabel) && strings.EqualFold(c.PIPPrefixID, other.PIPPrefixID)
+}
+
+func (c *InboundConfig) selectsPublicIP() bool {
+	return c != nil && (c.PIPName != "" || c.LoadBalancerIP != "")
+}
+
+func (c *InboundConfig) samePublicIPSelector(other *InboundConfig) bool {
+	if c == nil || other == nil {
+		return !c.selectsPublicIP() && !other.selectsPublicIP()
+	}
+	return strings.EqualFold(c.PIPName, other.PIPName) && canonicalIP(c.LoadBalancerIP) == canonicalIP(other.LoadBalancerIP) &&
+		strings.EqualFold(c.PIPResourceGroup, other.PIPResourceGroup)
+}
+
+// Omitting a prefix retains the allocation; specifying a different one requires verification.
+func (c *InboundConfig) changesPublicIPAllocation(previous *InboundConfig) bool {
+	return !c.samePublicIPSelector(previous) || c != nil && c.PIPPrefixID != "" &&
+		(previous == nil || !strings.EqualFold(c.PIPPrefixID, previous.PIPPrefixID))
+}
+
+// A resource edit can reapply explicit IP tags even when the tag annotation itself is unchanged.
+func (c *InboundConfig) needsIPTagCheck(previous *InboundConfig) bool {
+	return c != nil && c.IPTags != nil && (previous == nil || !c.sameSettings(previous))
+}
+
+func (c *InboundConfig) requestsPublicIPChanges() bool {
+	return c != nil && (c.PIPTags != nil || c.DNSLabel != nil || c.IPTags != nil || c.PIPPrefixID != "")
+}
+
+// Port order matters because each frontend port is paired with the backend port at the same index.
+func (c *InboundConfig) sameLoadBalancer(other *InboundConfig) bool {
 	if !portMappingsEqual(c.FrontendPorts, other.FrontendPorts) {
 		return false
 	}
@@ -171,10 +217,7 @@ func (c *InboundConfig) Equals(other *InboundConfig) bool {
 	if !stringSlicesEqual(c.IPFamilies, other.IPFamilies) {
 		return false
 	}
-	if !stringSlicesEqual(c.NamedTargetPorts, other.NamedTargetPorts) {
-		return false
-	}
-	return true
+	return stringSlicesEqual(c.NamedTargetPorts, other.NamedTargetPorts)
 }
 
 func stringSlicesEqual(a, b []string) bool {
@@ -366,6 +409,12 @@ type ServiceOperationState struct {
 	// LastAppliedConfig is the configuration last successfully applied to Azure.
 	// Used by UpdateService to short-circuit no-op updates.
 	LastAppliedConfig *ServiceConfig
+	// The observed allocation outlives edits to the Service's selectors and prefix.
+	publicIP *publicIPBinding
+	// Unlike RetryCount, this changes on dispatch and survives edits that reset backoff.
+	frontendAttempt uint64
+	// Serving ports were recovered, but a rejected edit deferred ingress publication.
+	ingressPending bool
 	// NSGPrepared permits a protected LB update for the current accepted configuration.
 	NSGPrepared bool
 	// RetainedBackendPorts covers recovered and retired-attempt ports, not a confirmed LB configuration.
@@ -390,7 +439,7 @@ type ServiceOperationState struct {
 	// forever; a later UpdateService with a changed spec clears it.
 	CreationFailedTerminal bool
 
-	// CreationRejected marks rejected egress configuration or confirmed member absence.
+	// CreationRejected marks an external prerequisite that can be retried after startup.
 	// Backoff in StateNotStarted does not block initial sync; a dispatched retry still does.
 	CreationRejected bool
 
@@ -478,6 +527,10 @@ type DiffTracker struct {
 	// to the InternalIPs its endpoints are registered under. Cleared by CompleteStartupReconciliation.
 	// Guarded by mu.
 	startupNodeIPs map[string][]string
+	// Only used before the workers start, while the Service operations are seeded.
+	startupPublicIPs map[string]*publicIPBinding
+	// Startup evidence only, never permission to publish. Guarded by mu.
+	deferredServing map[string]*servingBaseline
 
 	// Engine state management
 	pendingServiceOps       map[string]*ServiceOperationState

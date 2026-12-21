@@ -34,6 +34,9 @@ type Config struct {
 	// Azure resource group name
 	ResourceGroup string
 
+	ClusterName                            string
+	EnableIPTagMutationForExistingPublicIP bool
+
 	// Azure location/region (e.g. "eastus2"). Distinct from the difftracker
 	// Location type, which identifies a node by IP.
 	Location string

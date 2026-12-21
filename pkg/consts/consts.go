@@ -272,6 +272,8 @@ const (
 
 	ResourceGroupNamePattern = `^[\p{L}\p{Nd}_().-]{0,89}[\p{L}\p{Nd}_()-]$` // codespell:ignore nd
 
+	ServiceAnnotationAzurePrefix = "service.beta.kubernetes.io/azure-"
+
 	// ServiceAnnotationLoadBalancerInternal is the annotation used on the service
 	ServiceAnnotationLoadBalancerInternal = "service.beta.kubernetes.io/azure-load-balancer-internal"
 
@@ -500,7 +502,8 @@ const CreatedByTag = "k8s-azure-created-by"
 
 // port specific
 const (
-	PortAnnotationPrefixPattern            = "service.beta.kubernetes.io/port_%d_%s"
+	PortAnnotationPrefix                   = "service.beta.kubernetes.io/port_"
+	PortAnnotationPrefixPattern            = PortAnnotationPrefix + "%d_%s"
 	PortAnnotationNoLBRule      PortParams = "no_lb_rule"
 	// NoHealthProbeRule determines whether the port is only used for health probe. no lb probe rule will be created.
 	PortAnnotationNoHealthProbeRule PortParams = "no_probe_rule"
