@@ -14,7 +14,7 @@
 
 # syntax=docker/dockerfile:1
 
-FROM --platform=linux/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.27.4-1-bookworm@sha256:b77a6f88a35209bc77f807c963242b8b49cef2403dfb3a29ced302f1fadb1fd7 AS builder
+FROM --platform=linux/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-bookworm@sha256:ec708e747a1b3cf4e611529f02331d6b20dbf6f7819b35cd2ef641f3f5ca9893 AS builder
 
 ARG MS_GO_NOSYSTEMCRYPTO
 ARG ARCH=amd64
