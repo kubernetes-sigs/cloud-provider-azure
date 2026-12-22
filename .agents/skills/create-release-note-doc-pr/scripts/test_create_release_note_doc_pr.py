@@ -26,6 +26,7 @@ import unittest
 from unittest import mock
 
 import create_release_note_doc_pr as doc_pr
+import release_utils
 
 
 TAG = "v0.6.0"
@@ -280,7 +281,7 @@ class ReleaseNoteCommandTest(unittest.TestCase):
         }
         snapshot = original.copy()
 
-        env = doc_pr.release_note_env(original)
+        env = release_utils.release_note_env(original)
 
         self.assertEqual(original, snapshot)
         self.assertEqual(
@@ -294,18 +295,18 @@ class ReleaseNoteCommandTest(unittest.TestCase):
         )
 
     def test_resolve_bash_rejects_missing_or_unusable_bash(self) -> None:
-        with mock.patch.object(doc_pr.shutil, "which", return_value=None):
-            with self.assertRaisesRegex(doc_pr.CommandError, "not found in PATH"):
-                doc_pr.resolve_bash()
+        with mock.patch.object(release_utils.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(release_utils.CommandError, "not found in PATH"):
+                release_utils.resolve_bash()
 
         with (
-            mock.patch.object(doc_pr.shutil, "which", return_value="/wsl/bash"),
+            mock.patch.object(release_utils.shutil, "which", return_value="/wsl/bash"),
             mock.patch.object(
-                doc_pr.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)
+                release_utils.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)
             ),
         ):
-            with self.assertRaisesRegex(doc_pr.CommandError, "/wsl/bash cannot run"):
-                doc_pr.resolve_bash()
+            with self.assertRaisesRegex(release_utils.CommandError, "/wsl/bash cannot run"):
+                release_utils.resolve_bash()
 
 
 if __name__ == "__main__":

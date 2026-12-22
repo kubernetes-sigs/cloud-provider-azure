@@ -17,49 +17,23 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-
-class CommandError(RuntimeError):
-    pass
-
-
-def quote_cmd(cmd: list[str]) -> str:
-    return " ".join(shlex.quote(part) for part in cmd)
-
-
-def run(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str] | None = None,
-    dry_run: bool = False,
-    capture: bool = False,
-) -> str:
-    if dry_run:
-        print(f"+ {quote_cmd(cmd)}")
-        return ""
-
-    proc = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=env,
-        text=True,
-        capture_output=capture,
-    )
-    if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip()
-        stdout = (proc.stdout or "").strip()
-        details = stderr or stdout or f"command exited {proc.returncode}"
-        raise CommandError(f"{quote_cmd(cmd)}: {details}")
-    return (proc.stdout or "").rstrip("\n")
+# Leave no __pycache__ behind: it would make the worktree dirty.
+sys.dont_write_bytecode = True
+from release_utils import (  # noqa: E402
+    CommandError,
+    ensure_command,
+    load_github_env,
+    parse_remote_owner_repo,
+    release_note_env,
+    resolve_bash,
+    run,
+)
 
 
 def run_optional(cmd: list[str], *, cwd: Path) -> bool:
@@ -81,23 +55,6 @@ def ensure_repo_root() -> Path:
     return Path(root)
 
 
-def parse_remote_owner_repo(repo_root: Path, remote: str) -> str:
-    remote_url = run(["git", "remote", "get-url", remote], cwd=repo_root, capture=True).strip()
-    normalized = remote_url.removesuffix(".git")
-    patterns = (
-        r"^git@[^:]+:([^/]+)/([^/]+)$",
-        r"^https?://[^/]+/([^/]+)/([^/]+)$",
-        r"^ssh://git@[^/]+/([^/]+)/([^/]+)$",
-    )
-    for pattern in patterns:
-        match = re.match(pattern, normalized)
-        if match:
-            return f"{match.group(1)}/{match.group(2)}"
-    raise CommandError(
-        f"Failed to derive owner/repo from remote {remote!r}. Provide explicit override flags."
-    )
-
-
 def remote_exists(repo_root: Path, remote: str) -> bool:
     return run_optional(["git", "remote", "get-url", remote], cwd=repo_root)
 
@@ -110,57 +67,6 @@ def ensure_clean_worktree(repo_root: Path) -> None:
     status = run(["git", "status", "--porcelain"], cwd=repo_root, capture=True)
     if status.strip():
         raise CommandError("Working tree is not clean. Commit or stash changes first.")
-
-
-def ensure_command(name: str) -> None:
-    if not shutil.which(name):
-        raise CommandError(f"{name} is required but was not found in PATH.")
-
-
-def resolve_bash() -> str:
-    # Use the full path: on Windows, a bare "bash" can start WSL's bash even when
-    # Git Bash comes first in PATH.
-    bash = shutil.which("bash")
-    if bash is None:
-        raise CommandError("bash is required but was not found in PATH. On Windows, add Git Bash to PATH.")
-    probe = subprocess.run([bash, "-c", "command -v go"], capture_output=True)
-    if probe.returncode != 0:
-        raise CommandError(
-            f"{bash} cannot run or cannot find go. On Windows, put Git Bash before WSL's bash in PATH."
-        )
-    return bash
-
-
-def release_note_env(github_env: dict[str, str]) -> dict[str, str]:
-    # release-notes pulls in its own temporary clone. On Windows, Git reports the
-    # executable files there as modified unless file modes are ignored.
-    env = github_env.copy()
-    index = int(env.get("GIT_CONFIG_COUNT") or 0)
-    env["GIT_CONFIG_COUNT"] = str(index + 1)
-    env[f"GIT_CONFIG_KEY_{index}"] = "core.filemode"
-    env[f"GIT_CONFIG_VALUE_{index}"] = "false"
-    return env
-
-
-def load_github_env(repo_root: Path) -> dict[str, str]:
-    env = os.environ.copy()
-    if env.get("GITHUB_TOKEN"):
-        return env
-    if env.get("GH_TOKEN"):
-        env["GITHUB_TOKEN"] = env["GH_TOKEN"]
-        return env
-
-    token = subprocess.run(
-        ["gh", "auth", "token"],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-    )
-    if token.returncode == 0 and token.stdout.strip():
-        env["GITHUB_TOKEN"] = token.stdout.strip()
-        return env
-
-    raise CommandError("Could not resolve GitHub token. Provide GITHUB_TOKEN, GH_TOKEN, or run 'gh auth login'.")
 
 
 def resolve_base_remote(repo_root: Path, requested: str, base_branch: str) -> str:

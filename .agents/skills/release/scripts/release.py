@@ -17,16 +17,27 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import os
 import json
 import re
-import shlex
-import shutil
 import subprocess
 import sys
 import time
 import tempfile
 from pathlib import Path
+
+# Leave no __pycache__ behind: it would make the worktree dirty.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "create-release-note-doc-pr" / "scripts"))
+from release_utils import (  # noqa: E402
+    CommandError,
+    ensure_command,
+    load_github_env,
+    parse_remote_owner_repo,
+    print_cmd,
+    release_note_env,
+    resolve_bash,
+    run,
+)
 
 
 EXPECTED_ASSETS = [
@@ -45,97 +56,12 @@ EXPECTED_ASSETS = [
 STABLE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 
 
-class CommandError(RuntimeError):
-    pass
-
-
 def err(message: str) -> None:
     print(f"[ERROR] {message}", file=sys.stderr)
 
 
 def info(message: str) -> None:
     print(f"[INFO] {message}", file=sys.stderr)
-
-
-def quote_cmd(cmd: list[str]) -> str:
-    return " ".join(shlex.quote(part) for part in cmd)
-
-
-def print_cmd(cmd: list[str]) -> None:
-    print(f"+ {quote_cmd(cmd)}")
-
-
-def run(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str] | None = None,
-    dry_run: bool = False,
-    capture: bool = False,
-) -> str:
-    if dry_run:
-        print_cmd(cmd)
-        return ""
-
-    proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=capture)
-    if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip()
-        stdout = (proc.stdout or "").strip()
-        details = stderr or stdout or f"command exited {proc.returncode}"
-        raise CommandError(f"{quote_cmd(cmd)}: {details}")
-    return (proc.stdout or "").rstrip("\n")
-
-
-def ensure_command(name: str) -> None:
-    if shutil.which(name) is None:
-        raise CommandError(f"Required command not found in PATH: {name}")
-
-
-def resolve_bash() -> str:
-    # Use the full path: on Windows, a bare "bash" can start WSL's bash even when
-    # Git Bash comes first in PATH.
-    bash = shutil.which("bash")
-    if bash is None:
-        raise CommandError("bash is required but was not found in PATH. On Windows, add Git Bash to PATH.")
-    probe = subprocess.run([bash, "-c", "command -v go"], capture_output=True)
-    if probe.returncode != 0:
-        raise CommandError(
-            f"{bash} cannot run or cannot find go. On Windows, put Git Bash before WSL's bash in PATH."
-        )
-    return bash
-
-
-def release_note_env(github_env: dict[str, str]) -> dict[str, str]:
-    # release-notes pulls in its own temporary clone. On Windows, Git reports the
-    # executable files there as modified unless file modes are ignored.
-    env = github_env.copy()
-    index = int(env.get("GIT_CONFIG_COUNT") or 0)
-    env["GIT_CONFIG_COUNT"] = str(index + 1)
-    env[f"GIT_CONFIG_KEY_{index}"] = "core.filemode"
-    env[f"GIT_CONFIG_VALUE_{index}"] = "false"
-    return env
-
-
-def load_github_env(repo_root: Path) -> dict[str, str]:
-    # Release-note generation now runs locally in the skill, so resolve the same
-    # GitHub token sources the docs helper uses and prefer automatic toolchain
-    # upgrades over the workflow's fixed runner Go version.
-    env = os.environ.copy()
-    if env.get("GITHUB_TOKEN"):
-        env.setdefault("GOTOOLCHAIN", "auto")
-        return env
-    if env.get("GH_TOKEN"):
-        env["GITHUB_TOKEN"] = env["GH_TOKEN"]
-        env.setdefault("GOTOOLCHAIN", "auto")
-        return env
-
-    token = subprocess.run(["gh", "auth", "token"], cwd=repo_root, text=True, capture_output=True)
-    if token.returncode == 0 and token.stdout.strip():
-        env["GITHUB_TOKEN"] = token.stdout.strip()
-        env.setdefault("GOTOOLCHAIN", "auto")
-        return env
-
-    raise CommandError("Could not resolve GitHub token. Provide GITHUB_TOKEN, GH_TOKEN, or run 'gh auth login'.")
 
 
 def ensure_repo_root() -> Path:
@@ -155,21 +81,6 @@ def validate_tag(tag: str) -> None:
         raise CommandError(f"Expected stable tag in the form vX.Y.Z, got {tag!r}.")
 
 
-def parse_remote_owner_repo(repo_root: Path, remote: str) -> str:
-    remote_url = run(["git", "-C", str(repo_root), "remote", "get-url", remote], cwd=repo_root, capture=True)
-    normalized = remote_url.removesuffix(".git")
-    patterns = (
-        r"^git@[^:]+:([^/]+)/([^/]+)$",
-        r"^https?://[^/]+/([^/]+)/([^/]+)$",
-        r"^ssh://git@[^/]+/([^/]+)/([^/]+)$",
-    )
-    for pattern in patterns:
-        match = re.match(pattern, normalized)
-        if match:
-            return f"{match.group(1)}/{match.group(2)}"
-    raise CommandError(f"Could not derive owner/repo from remote {remote!r}. Pass --github-repo explicitly.")
-
-
 def resolve_github_repo(repo_root: Path, remote: str, explicit_repo: str) -> str:
     if explicit_repo:
         return explicit_repo
@@ -180,7 +91,7 @@ def resolve_github_repo(repo_root: Path, remote: str, explicit_repo: str) -> str
     )
     if remote_check.returncode != 0:
         raise CommandError(f"Remote {remote!r} does not exist.")
-    return parse_remote_owner_repo(repo_root, remote)
+    return parse_remote_owner_repo(repo_root, remote, hint="Pass --github-repo explicitly.")
 
 
 def build_create_release_tags_cmd(
@@ -577,6 +488,8 @@ def prepare_release(
     run(["gh", "run", "watch", run_id, "-R", github_repo, "--exit-status", "--compact"], cwd=repo_root)
 
     github_env = load_github_env(repo_root)
+    # Prefer automatic toolchain upgrades over the workflow's fixed runner Go version.
+    github_env.setdefault("GOTOOLCHAIN", "auto")
     with tempfile.TemporaryDirectory(prefix=f"release-{tag}-") as temp_dir:
         # Keep all intermediate files ephemeral; the draft release on GitHub is
         # the durable handoff between `prepare` and `publish`.
