@@ -91,6 +91,31 @@ def ensure_command(name: str) -> None:
         raise CommandError(f"Required command not found in PATH: {name}")
 
 
+def resolve_bash() -> str:
+    # Use the full path: on Windows, a bare "bash" can start WSL's bash even when
+    # Git Bash comes first in PATH.
+    bash = shutil.which("bash")
+    if bash is None:
+        raise CommandError("bash is required but was not found in PATH. On Windows, add Git Bash to PATH.")
+    probe = subprocess.run([bash, "-c", "command -v go"], capture_output=True)
+    if probe.returncode != 0:
+        raise CommandError(
+            f"{bash} cannot run or cannot find go. On Windows, put Git Bash before WSL's bash in PATH."
+        )
+    return bash
+
+
+def release_note_env(github_env: dict[str, str]) -> dict[str, str]:
+    # release-notes pulls in its own temporary clone. On Windows, Git reports the
+    # executable files there as modified unless file modes are ignored.
+    env = github_env.copy()
+    index = int(env.get("GIT_CONFIG_COUNT") or 0)
+    env["GIT_CONFIG_COUNT"] = str(index + 1)
+    env[f"GIT_CONFIG_KEY_{index}"] = "core.filemode"
+    env[f"GIT_CONFIG_VALUE_{index}"] = "false"
+    return env
+
+
 def load_github_env(repo_root: Path) -> dict[str, str]:
     # Release-note generation now runs locally in the skill, so resolve the same
     # GitHub token sources the docs helper uses and prefer automatic toolchain
@@ -331,12 +356,12 @@ def download_workflow_artifacts(repo_root: Path, github_repo: str, run_id: str, 
     run(["gh", "run", "download", run_id, "-R", github_repo, "-D", str(download_dir)], cwd=repo_root, dry_run=dry_run)
 
 
-def generate_release_notes(repo_root: Path, tag: str, notes_file: Path, *, github_env: dict[str, str], dry_run: bool = False) -> None:
+def generate_release_notes(repo_root: Path, tag: str, notes_file: Path, *, bash: str, github_env: dict[str, str], dry_run: bool = False) -> None:
     notes_file.parent.mkdir(parents=True, exist_ok=True)
     run(
-        ["./hack/generate-release-note.sh", tag, str(notes_file)],
+        [bash, "./hack/generate-release-note.sh", tag, str(notes_file)],
         cwd=repo_root,
-        env=github_env,
+        env=release_note_env(github_env),
         dry_run=dry_run,
     )
 
@@ -497,7 +522,7 @@ def prepare_release(
         print("[OK] Dry run: would wait for the workflow run, download artifacts, and create or update the draft release:")
         print_cmd(["gh", "run", "watch", "<run-id>", "-R", github_repo, "--exit-status", "--compact"])
         print_cmd(["gh", "run", "download", "<run-id>", "-R", github_repo, "-D", "<artifacts-dir>"])
-        print_cmd(["./hack/generate-release-note.sh", tag, "<release-notes.md>"])
+        print_cmd(["bash", "./hack/generate-release-note.sh", tag, "<release-notes.md>"])
         print_cmd(
             [
                 "gh",
@@ -534,6 +559,8 @@ def prepare_release(
 
     ensure_command("gh")
     ensure_command("git")
+    # Check this before pushing the tag; release notes are generated after the build.
+    bash = resolve_bash()
     output = run(tag_cmd, cwd=repo_root, capture=True)
     if output:
         print(output)
@@ -559,7 +586,7 @@ def prepare_release(
 
         download_workflow_artifacts(repo_root, github_repo, run_id, artifacts_dir)
         artifact_paths = [find_downloaded_asset(artifacts_dir, asset) for asset in EXPECTED_ASSETS]
-        generate_release_notes(repo_root, tag, notes_file, github_env=github_env)
+        generate_release_notes(repo_root, tag, notes_file, bash=bash, github_env=github_env)
         ensure_draft_release(repo_root, github_repo, tag, notes_file)
         upload_release_assets(repo_root, github_repo, tag, artifact_paths)
 

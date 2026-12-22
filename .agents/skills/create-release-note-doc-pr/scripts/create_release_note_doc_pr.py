@@ -117,6 +117,31 @@ def ensure_command(name: str) -> None:
         raise CommandError(f"{name} is required but was not found in PATH.")
 
 
+def resolve_bash() -> str:
+    # Use the full path: on Windows, a bare "bash" can start WSL's bash even when
+    # Git Bash comes first in PATH.
+    bash = shutil.which("bash")
+    if bash is None:
+        raise CommandError("bash is required but was not found in PATH. On Windows, add Git Bash to PATH.")
+    probe = subprocess.run([bash, "-c", "command -v go"], capture_output=True)
+    if probe.returncode != 0:
+        raise CommandError(
+            f"{bash} cannot run or cannot find go. On Windows, put Git Bash before WSL's bash in PATH."
+        )
+    return bash
+
+
+def release_note_env(github_env: dict[str, str]) -> dict[str, str]:
+    # release-notes pulls in its own temporary clone. On Windows, Git reports the
+    # executable files there as modified unless file modes are ignored.
+    env = github_env.copy()
+    index = int(env.get("GIT_CONFIG_COUNT") or 0)
+    env["GIT_CONFIG_COUNT"] = str(index + 1)
+    env[f"GIT_CONFIG_KEY_{index}"] = "core.filemode"
+    env[f"GIT_CONFIG_VALUE_{index}"] = "false"
+    return env
+
+
 def load_github_env(repo_root: Path) -> dict[str, str]:
     env = os.environ.copy()
     if env.get("GITHUB_TOKEN"):
@@ -291,6 +316,8 @@ def main() -> int:
 
     ensure_command("git")
     ensure_command("gh")
+    if not args.no_generate:
+        bash = resolve_bash()
 
     repo_root = ensure_repo_root()
     ensure_clean_worktree(repo_root)
@@ -360,9 +387,9 @@ def main() -> int:
             # Reuse the same authenticated environment for release-note
             # generation so the helper does not depend on ambient shell state.
             run(
-                ["./hack/generate-release-note.sh", args.tag, str(temp_path), "true"],
+                [bash, "./hack/generate-release-note.sh", args.tag, str(temp_path), "true"],
                 cwd=repo_root,
-                env=github_env,
+                env=release_note_env(github_env),
                 dry_run=args.dry_run,
             )
 
