@@ -25,7 +25,9 @@ import time
 import tempfile
 from pathlib import Path
 
+# Importing release_utils would create __pycache__ and fail the clean-worktree check.
 sys.dont_write_bytecode = True
+# release_utils.py lives in the create-release-note-doc-pr skill.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "create-release-note-doc-pr" / "scripts"))
 from release_utils import (  # noqa: E402
     CommandError,
