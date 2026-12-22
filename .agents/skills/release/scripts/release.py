@@ -25,7 +25,6 @@ import time
 import tempfile
 from pathlib import Path
 
-# Leave no __pycache__ behind: it would make the worktree dirty.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "create-release-note-doc-pr" / "scripts"))
 from release_utils import (  # noqa: E402

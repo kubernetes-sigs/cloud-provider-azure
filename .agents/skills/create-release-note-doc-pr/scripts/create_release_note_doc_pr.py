@@ -23,7 +23,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Leave no __pycache__ behind: it would make the worktree dirty.
 sys.dont_write_bytecode = True
 from release_utils import (  # noqa: E402
     CommandError,
