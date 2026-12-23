@@ -23,8 +23,8 @@ python3 <SKILL_DIR>/scripts/create_release_note_doc_pr.py --tag v1.35.7
 
 - Clean git working tree
 - `gh` CLI installed and authenticated
-- `bash` and `go` in `PATH` unless using `--no-generate`. On Windows, Git Bash
-  must come before WSL's `bash`
+- `bash` and `go` in `PATH` unless using `--no-generate`. On Windows, put
+  Git Bash before WSL's `bash`, or run everything in WSL
 - GitHub token available through `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`
 
 Default remote behavior:

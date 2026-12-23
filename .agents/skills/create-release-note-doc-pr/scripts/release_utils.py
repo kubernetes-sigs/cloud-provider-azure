@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -68,10 +69,15 @@ def resolve_bash() -> str:
     bash = shutil.which("bash")
     if bash is None:
         raise CommandError("bash is required but was not found in PATH. On Windows, add Git Bash to PATH.")
-    probe = subprocess.run([bash, "-c", "command -v go"], capture_output=True)
+    # The script writes to a temp path from this Python, so bash must be able to open it.
+    probe = subprocess.run(
+        [bash, "-c", 'command -v go && [ -d "$1" ]', "_", tempfile.gettempdir()],
+        capture_output=True,
+    )
     if probe.returncode != 0:
         raise CommandError(
-            f"{bash} cannot run or cannot find go. On Windows, put Git Bash before WSL's bash in PATH."
+            f"{bash} cannot find go or open this Python's temp directory. Use Python, bash and go from "
+            "the same environment. On Windows, put Git Bash before WSL's bash in PATH, or run everything in WSL."
         )
     return bash
 

@@ -305,7 +305,7 @@ class ReleaseNoteCommandTest(unittest.TestCase):
                 release_utils.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)
             ),
         ):
-            with self.assertRaisesRegex(release_utils.CommandError, "/wsl/bash cannot run"):
+            with self.assertRaisesRegex(release_utils.CommandError, "/wsl/bash cannot find go"):
                 release_utils.resolve_bash()
 
 

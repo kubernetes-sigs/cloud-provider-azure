@@ -75,7 +75,7 @@ python3 <SKILL_DIR>/scripts/release.py publish \
   release notes locally, creates or updates the draft release, uploads the
   assets, and verifies the draft contents.
 - `prepare` needs `bash` and `go` in `PATH` and checks them before pushing the
-  tag. On Windows, Git Bash must come before WSL's `bash`.
+  tag. On Windows, put Git Bash before WSL's `bash`, or run everything in WSL.
 - `publish` keeps latest-release handling explicit. `--latest auto` marks the
   release as latest only when its `major.minor` series is the highest stable
   series currently published.
