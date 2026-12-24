@@ -41,6 +41,7 @@ import (
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
@@ -223,7 +224,14 @@ func TestLoadBalancerBackendPoolUpdater(t *testing.T) {
 			if tc.changeLB {
 				cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb2"})
 			}
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithPorts([]v1.ServicePort{}...).
+				WithClusterIP("10.0.0.2").
+				WithIPFamilies(v1.IPv4Protocol).
+				Build()
 			client := fake.NewSimpleClientset(&svc)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -385,7 +393,14 @@ func TestLoadBalancerBackendPoolUpdaterFailed(t *testing.T) {
 			cloud := GetTestCloud(ctrl)
 			cloud.localServiceNameToServiceInfoMap = sync.Map{}
 			cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithPorts([]v1.ServicePort{}...).
+				WithClusterIP("10.0.0.2").
+				WithIPFamilies(v1.IPv4Protocol).
+				Build()
 			client := fake.NewSimpleClientset(&svc)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -551,7 +566,14 @@ func TestEndpointSlicesInformer(t *testing.T) {
 			if !tc.notLocal {
 				cloud.localServiceNameToServiceInfoMap.Store("test/svc1", &serviceInfo{lbName: "lb1"})
 			}
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithPorts([]v1.ServicePort{}...).
+				WithClusterIP("10.0.0.2").
+				WithIPFamilies(v1.IPv4Protocol).
+				Build()
 			client := fake.NewSimpleClientset(&svc, tc.existingEPS)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -660,7 +682,14 @@ func TestEndpointSlicesInformerDeduplicatesNodeIPs(t *testing.T) {
 				"node2": utilsets.NewString("10.0.0.2"),
 			}
 
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithPorts([]v1.ServicePort{}...).
+				WithClusterIP("10.0.0.2").
+				WithIPFamilies(v1.IPv4Protocol).
+				Build()
 			client := fake.NewSimpleClientset(&svc, tc.existingEPS)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -797,8 +826,11 @@ func TestGetBackendPoolNamesAndIDsForService(t *testing.T) {
 	cloud.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{
 		{},
 	}
-	svc := getTestService("test", v1.ProtocolTCP, nil, false)
-	svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("test").
+		WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+		Build()
 	_ = cloud.getBackendPoolNamesForService(&svc, "test")
 	_ = cloud.getBackendPoolIDsForService(&svc, "test", "lb")
 }
@@ -822,7 +854,14 @@ func TestCheckAndApplyLocalServiceBackendPoolUpdates(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			cloud := GetTestCloud(ctrl)
 			cloud.localServiceNameToServiceInfoMap.Store("default/svc1", &serviceInfo{lbName: "lb1"})
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("svc1").
+				WithUID("svc1").
+				WithPorts([]v1.ServicePort{}...).
+				WithClusterIP("10.0.0.2").
+				WithIPFamilies(v1.IPv4Protocol).
+				Build()
 			client := fake.NewSimpleClientset(&svc)
 			cloud.KubeClient = client
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
@@ -1121,7 +1160,14 @@ func TestLoadBalancerBackendPoolUpdaterSerializesWithServiceReconcileLock(t *tes
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("svc1").
+		WithUID("svc1").
+		WithPorts([]v1.ServicePort{}...).
+		WithClusterIP("10.0.0.2").
+		WithIPFamilies(v1.IPv4Protocol).
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1181,7 +1227,14 @@ func TestLoadBalancerBackendPoolUpdaterAddOperationNotBlockedDuringProcess(t *te
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("svc1").
+		WithUID("svc1").
+		WithPorts([]v1.ServicePort{}...).
+		WithClusterIP("10.0.0.2").
+		WithIPFamilies(v1.IPv4Protocol).
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1285,7 +1338,14 @@ func TestLoadBalancerBackendPoolUpdaterCompletesOnUnlockFailure(t *testing.T) {
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("svc1").
+		WithUID("svc1").
+		WithPorts([]v1.ServicePort{}...).
+		WithClusterIP("10.0.0.2").
+		WithIPFamilies(v1.IPv4Protocol).
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1338,7 +1398,14 @@ func TestLoadBalancerBackendPoolUpdaterFiltersOperationsWhenLBChangedDuringProce
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("svc1").
+		WithUID("svc1").
+		WithPorts([]v1.ServicePort{}...).
+		WithClusterIP("10.0.0.2").
+		WithIPFamilies(v1.IPv4Protocol).
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()
@@ -1390,7 +1457,14 @@ func TestLoadBalancerBackendPoolUpdaterRemoveOperationCancelsOperationsBeforeDra
 	cloud.localServiceNameToServiceInfoMap = sync.Map{}
 	cloud.localServiceNameToServiceInfoMap.Store("ns1/svc1", &serviceInfo{lbName: "lb1"})
 
-	svc := getTestService("svc1", v1.ProtocolTCP, nil, false)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("svc1").
+		WithUID("svc1").
+		WithPorts([]v1.ServicePort{}...).
+		WithClusterIP("10.0.0.2").
+		WithIPFamilies(v1.IPv4Protocol).
+		Build()
 	client := fake.NewSimpleClientset(&svc)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	cloud.serviceLister = informerFactory.Core().V1().Services().Lister()

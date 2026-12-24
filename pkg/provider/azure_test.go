@@ -70,7 +70,9 @@ const (
 
 // Test flipServiceInternalAnnotation
 func TestFlipServiceInternalAnnotation(t *testing.T) {
-	svc := getTestService("servicea", v1.ProtocolTCP, nil, false, 80)
+	k8sFx := fixture.NewFixture().Kubernetes()
+
+	svc := k8sFx.Service().Build()
 	svcUpdated := flipServiceInternalAnnotation(&svc)
 	if !requiresInternalLoadBalancer(svcUpdated) {
 		t.Errorf("Expected svc to be an internal service")
@@ -80,7 +82,7 @@ func TestFlipServiceInternalAnnotation(t *testing.T) {
 		t.Errorf("Expected svc to be an external service")
 	}
 
-	svc2 := getInternalTestService("serviceb", 8081)
+	svc2 := k8sFx.Service().WithInternalEnabled().Build()
 	svc2Updated := flipServiceInternalAnnotation(&svc2)
 	if requiresInternalLoadBalancer(svc2Updated) {
 		t.Errorf("Expected svc to be an external service")
@@ -97,8 +99,16 @@ func TestAddPort(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
-	svc := getTestService("service1", v1.ProtocolTCP, nil, false, 80)
+	svc := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		Build()
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnv(az, expectedInterfaces, expectedVirtualMachines, 1)
 
@@ -521,12 +531,27 @@ func TestReconcileLoadBalancerAddServicesOnMultipleSubnets(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc1 := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 8081)
-	svc2 := getInternalTestServiceDualStack("service2", 8081)
+	svc1 := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(8081)).
+		Build()
+	svc2 := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service2").
+		WithUID("service2").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(8081)).
+		WithInternalEnabled().
+		Build()
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 	setMockLBsDualStack(az, &expectedLBs, "service", 1, 1, false)
@@ -574,11 +599,18 @@ func TestReconcileLoadBalancerEditServiceSubnet(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc := getInternalTestServiceDualStack("service1", 8081)
+	svc := k8sFx.Service().
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(8081)).
+		WithInternalEnabled().
+		Build()
 	validateTestSubnet(t, az, &svc)
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
@@ -622,13 +654,21 @@ func TestReconcileLoadBalancerNodeHealth(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
-	svc.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyTypeLocal
-	svc.Spec.HealthCheckNodePort = int32(32456)
+	svc := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal).
+		WithHealthCheckNodePort(32456).
+		Build()
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 	setMockLBsDualStack(az, &expectedLBs, "service", 1, 1, false)
@@ -656,11 +696,19 @@ func TestReconcileLoadBalancerRemoveService(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80, 443)
+	svc := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(443)).
+		Build()
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 	setMockLBsDualStack(az, &expectedLBs, "service", 1, 1, false)
@@ -696,11 +744,19 @@ func TestReconcileLoadBalancerRemoveAllPortsRemovesFrontendConfig(t *testing.T) 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
 
-	svc := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
+	svc := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		Build()
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 	setMockLBsDualStack(az, &expectedLBs, "service", 1, 1, false)
@@ -718,7 +774,13 @@ func TestReconcileLoadBalancerRemoveAllPortsRemovesFrontendConfig(t *testing.T) 
 	assert.Nil(t, err)
 	validateLoadBalancer(t, az, lb, svc)
 
-	svcUpdated := getTestServiceDualStack("service1", v1.ProtocolTCP, nil)
+	svcUpdated := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts([]v1.ServicePort{}...).
+		Build()
 
 	expectedLBs[0].Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{}
 	mockLBsClient := az.NetworkClientFactory.GetLoadBalancerClient().(*mock_loadbalancerclient.MockInterface)
@@ -740,6 +802,8 @@ func TestReconcileLoadBalancerRemovesPort(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 1)
@@ -753,13 +817,25 @@ func TestReconcileLoadBalancerRemovesPort(t *testing.T) {
 	mockPLSRepo.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&armnetwork.PrivateLinkService{ID: to.Ptr(consts.PrivateLinkServiceNotExistID)}, nil).AnyTimes()
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 	setMockLBsDualStack(az, &expectedLBs, "service", 1, 1, false)
-	svc := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80, 443)
+	svc := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(443)).
+		Build()
 	_, _, err := az.reconcileLoadBalancer(context.TODO(), testClusterName, &svc, clusterResources.nodes, true /* wantLb */)
 	assert.Nil(t, err)
 
 	expectedLBs = make([]*armnetwork.LoadBalancer, 0)
 	setMockLBsDualStack(az, &expectedLBs, "service", 1, 1, false)
-	svcUpdated := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80)
+	svcUpdated := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80)).
+		Build()
 	lb, _, err := az.reconcileLoadBalancer(context.TODO(), testClusterName, &svcUpdated, clusterResources.nodes, true /* wantLb */)
 	assert.Nil(t, err)
 
@@ -771,12 +847,26 @@ func TestReconcileLoadBalancerMultipleServices(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnvDualStack(az, expectedInterfaces, expectedVirtualMachines, 2)
 
-	svc1 := getTestServiceDualStack("service1", v1.ProtocolTCP, nil, 80, 443)
-	svc2 := getTestServiceDualStack("service2", v1.ProtocolTCP, nil, 81)
+	svc1 := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service1").
+		WithUID("service1").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(80), k8sFx.TCPPort(443)).
+		Build()
+	svc2 := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("service2").
+		WithUID("service2").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithPorts(k8sFx.TCPPort(81)).
+		Build()
 
 	expectedLBs := make([]*armnetwork.LoadBalancer, 0)
 	setMockLBsDualStack(az, &expectedLBs, "service", 1, 1, false)
@@ -814,8 +904,14 @@ func TestServiceDefaultsToNoSessionPersistence(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
-	svc := getTestService("service-sa-omitted1", v1.ProtocolTCP, nil, false, 8081)
+	svc := k8sFx.Service().
+		WithUID("service-sa-omitted1").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithPorts(k8sFx.TCPPort(8081)).
+		Build()
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnv(az, expectedInterfaces, expectedVirtualMachines, 1)
 
@@ -871,9 +967,15 @@ func TestServiceRespectsNoSessionAffinity(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
-	svc := getTestService("service-sa-none", v1.ProtocolTCP, nil, false, 8081)
-	svc.Spec.SessionAffinity = v1.ServiceAffinityNone
+	svc := k8sFx.Service().
+		WithUID("service-sa-none").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithPorts(k8sFx.TCPPort(8081)).
+		WithSessionAffinity(v1.ServiceAffinityNone).
+		Build()
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnv(az, expectedInterfaces, expectedVirtualMachines, 1)
 
@@ -933,9 +1035,15 @@ func TestServiceRespectsClientIPSessionAffinity(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
-	svc := getTestService("service-sa-clientip", v1.ProtocolTCP, nil, false, 8081)
-	svc.Spec.SessionAffinity = v1.ServiceAffinityClientIP
+	svc := k8sFx.Service().
+		WithUID("service-sa-clientip").
+		WithIPFamilies(v1.IPv4Protocol).
+		WithPorts(k8sFx.TCPPort(8081)).
+		WithSessionAffinity(v1.ServiceAffinityClientIP).
+		Build()
 	clusterResources, expectedInterfaces, expectedVirtualMachines := getClusterResources(az, 1, 1)
 	setMockEnv(az, expectedInterfaces, expectedVirtualMachines, 1)
 
@@ -995,7 +1103,12 @@ func TestReconcilePublicIPsWithNewService(t *testing.T) {
 	defer ctrl.Finish()
 
 	az := GetTestCloud(ctrl)
-	svc := getTestServiceDualStack("servicea", v1.ProtocolTCP, nil, 80, 443)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("servicea").
+		WithUID("servicea").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		Build()
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(&svc)
 
 	setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
@@ -1027,7 +1140,12 @@ func TestReconcilePublicIPsRemoveService(t *testing.T) {
 	defer ctrl.Finish()
 
 	az := GetTestCloud(ctrl)
-	svc := getTestServiceDualStack("servicea", v1.ProtocolTCP, nil, 80, 443)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("servicea").
+		WithUID("servicea").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		Build()
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(&svc)
 
 	setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
@@ -1048,7 +1166,13 @@ func TestReconcilePublicIPsWithInternalService(t *testing.T) {
 	defer ctrl.Finish()
 
 	az := GetTestCloud(ctrl)
-	svc := getInternalTestServiceDualStack("servicea", 80, 443)
+	svc := fixture.NewFixture().Kubernetes().Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("servicea").
+		WithUID("servicea").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithInternalEnabled().
+		Build()
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(&svc)
 
 	setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
@@ -1063,8 +1187,16 @@ func TestReconcilePublicIPsWithExternalAndInternalSwitch(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	az := GetTestCloud(ctrl)
-	svc := getInternalTestServiceDualStack("servicea", 80, 443)
+	svc := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("servicea").
+		WithUID("servicea").
+		WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+		WithInternalEnabled().
+		Build()
 	v4Enabled, v6Enabled := getIPFamiliesEnabled(&svc)
 
 	setMockPublicIPs(az, 1, v4Enabled, v6Enabled)
@@ -1074,7 +1206,12 @@ func TestReconcilePublicIPsWithExternalAndInternalSwitch(t *testing.T) {
 	validatePublicIPs(t, pips, &svc, true)
 
 	// Update to external service
-	svcUpdated := getTestService("servicea", v1.ProtocolTCP, nil, false, 80)
+	svcUpdated := k8sFx.Service().
+		WithNamespace(metav1.NamespaceDefault).
+		WithName("servicea").
+		WithUID("servicea").
+		WithIPFamilies(v1.IPv4Protocol).
+		Build()
 	pips, err = az.reconcilePublicIPs(context.TODO(), testClusterName, &svcUpdated, "", true /* wantLb*/)
 	assert.Nil(t, err)
 	validatePublicIPs(t, pips, &svcUpdated, true)
@@ -1211,78 +1348,6 @@ func getClusterResources(az *Cloud, vmCount int, availabilitySetCount int) (clus
 
 func getBackendPort(port int32) int32 {
 	return port + 10000
-}
-
-// TODO: This function should be merged into getTestService()
-func getTestServiceDualStack(identifier string, proto v1.Protocol, annotations map[string]string, requestedPorts ...int32) v1.Service {
-	svc := getTestServiceCommon(identifier, proto, annotations, requestedPorts...)
-	svc.Spec.ClusterIPs = []string{"10.0.0.2", "fd00::1907"}
-	svc.Spec.IPFamilies = []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol}
-
-	return svc
-}
-
-func getTestService(identifier string, proto v1.Protocol, annotations map[string]string, isIPv6 bool, requestedPorts ...int32) v1.Service {
-	svc := getTestServiceCommon(identifier, proto, annotations, requestedPorts...)
-	svc.Spec.ClusterIP = "10.0.0.2"
-	svc.Spec.IPFamilies = []v1.IPFamily{v1.IPv4Protocol}
-	if isIPv6 {
-		svc.Spec.ClusterIP = "fd00::1907"
-		svc.Spec.IPFamilies = []v1.IPFamily{v1.IPv6Protocol}
-	}
-
-	return svc
-}
-
-func getTestServiceCommon(identifier string, proto v1.Protocol, annotations map[string]string, requestedPorts ...int32) v1.Service {
-	ports := []v1.ServicePort{}
-	for _, port := range requestedPorts {
-		ports = append(ports, v1.ServicePort{
-			Name:     fmt.Sprintf("port-tcp-%d", port),
-			Protocol: proto,
-			Port:     port,
-			NodePort: getBackendPort(port),
-		})
-	}
-
-	svc := v1.Service{
-		Spec: v1.ServiceSpec{
-			Type:  v1.ServiceTypeLoadBalancer,
-			Ports: ports,
-		},
-	}
-	svc.Name = identifier
-	svc.Namespace = "default"
-	svc.UID = types.UID(identifier)
-	if annotations == nil {
-		svc.Annotations = make(map[string]string)
-	} else {
-		svc.Annotations = annotations
-	}
-
-	return svc
-}
-
-func getInternalTestService(identifier string, requestedPorts ...int32) v1.Service {
-	return getTestServiceWithAnnotation(identifier, map[string]string{consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue}, false, requestedPorts...)
-}
-
-// getInternalTestServiceDualStack() should be merged into getInternalTestService()
-func getInternalTestServiceDualStack(identifier string, requestedPorts ...int32) v1.Service {
-	return getTestServiceWithAnnotation(identifier, map[string]string{consts.ServiceAnnotationLoadBalancerInternal: consts.TrueAnnotationValue}, true, requestedPorts...)
-}
-
-func getTestServiceWithAnnotation(identifier string, annotations map[string]string, isDualStack bool, requestedPorts ...int32) v1.Service {
-	var svc v1.Service
-	if isDualStack {
-		svc = getTestServiceDualStack(identifier, v1.ProtocolTCP, nil, requestedPorts...)
-	} else {
-		svc = getTestService(identifier, v1.ProtocolTCP, nil, false, requestedPorts...)
-	}
-	for k, v := range annotations {
-		svc.Annotations[k] = v
-	}
-	return svc
 }
 
 func getServiceSourceRanges(service *v1.Service) []string {
