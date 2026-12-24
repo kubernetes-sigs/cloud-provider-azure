@@ -26,6 +26,7 @@ import unittest
 from unittest import mock
 
 import create_release_note_doc_pr as doc_pr
+import release_utils
 
 
 TAG = "v0.6.0"
@@ -46,6 +47,7 @@ Full Changelog: v0.5.0..v0.6.0
 url: this is body text, not front matter
 """
 URL_LINE = 'url: "/blog/v0.6.0/"\n'
+GENERATE_CMD = ["/test/bash", "./hack/generate-release-note.sh"]
 
 
 class ReleaseNoteURLTest(unittest.TestCase):
@@ -170,7 +172,8 @@ class ReleaseNoteURLTest(unittest.TestCase):
                 return ""
             if cmd[:2] == ["git", "rev-parse"]:
                 return "master"
-            if cmd[0] == "./hack/generate-release-note.sh":
+            if cmd[:2] == GENERATE_CMD:
+                self.assertEqual(kwargs["env"]["GIT_CONFIG_KEY_0"], "core.filemode")
                 # Simulate the documentation branch's existing generator, which
                 # emits a date but no explicit URL.
                 self.write_note()
@@ -183,6 +186,7 @@ class ReleaseNoteURLTest(unittest.TestCase):
                 "ensure_command": None,
                 "ensure_repo_root": self.repo,
                 "ensure_clean_worktree": None,
+                "resolve_bash": "/test/bash",
                 "remote_exists": True,
                 "resolve_base_remote": "upstream",
                 "resolve_target_repo": "kubernetes-sigs/cloud-provider-azure",
@@ -210,7 +214,7 @@ class ReleaseNoteURLTest(unittest.TestCase):
     def test_main_normalizes_generated_note_before_staging(self) -> None:
         commands, staged_content = self.run_main()
 
-        self.assertTrue(any(cmd[0] == "./hack/generate-release-note.sh" for cmd in commands))
+        self.assertTrue(any(cmd[:2] == GENERATE_CMD for cmd in commands))
         self.assertEqual(len(staged_content), 1)
         self.assertIn(URL_LINE, staged_content[0])
         self.assertIn("date: 2020-09-01\n", staged_content[0])
@@ -220,7 +224,7 @@ class ReleaseNoteURLTest(unittest.TestCase):
 
         commands, staged_content = self.run_main("--no-generate")
 
-        self.assertFalse(any(cmd[0] == "./hack/generate-release-note.sh" for cmd in commands))
+        self.assertFalse(any("./hack/generate-release-note.sh" in cmd for cmd in commands))
         self.assertEqual(len(staged_content), 1)
         self.assertIn(URL_LINE, staged_content[0])
 
@@ -266,6 +270,43 @@ class ReleaseNoteURLTest(unittest.TestCase):
                 page = next(row for row in rows if row["title"] == TAG)
                 self.assertEqual(page["permalink"], base_url + "blog/v0.6.0/")
                 self.assertTrue(page["date"].startswith("2020-09-01"))
+
+
+class ReleaseNoteCommandTest(unittest.TestCase):
+    def test_env_keeps_existing_git_config_and_input(self) -> None:
+        original = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.longpaths",
+            "GIT_CONFIG_VALUE_0": "true",
+        }
+        snapshot = original.copy()
+
+        env = release_utils.release_note_env(original)
+
+        self.assertEqual(original, snapshot)
+        self.assertEqual(
+            env,
+            {
+                **original,
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_1": "core.filemode",
+                "GIT_CONFIG_VALUE_1": "false",
+            },
+        )
+
+    def test_resolve_bash_rejects_missing_or_unusable_bash(self) -> None:
+        with mock.patch.object(release_utils.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(release_utils.CommandError, "not found in PATH"):
+                release_utils.resolve_bash()
+
+        with (
+            mock.patch.object(release_utils.shutil, "which", return_value="/wsl/bash"),
+            mock.patch.object(
+                release_utils.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)
+            ),
+        ):
+            with self.assertRaisesRegex(release_utils.CommandError, "/wsl/bash cannot find go"):
+                release_utils.resolve_bash()
 
 
 if __name__ == "__main__":
