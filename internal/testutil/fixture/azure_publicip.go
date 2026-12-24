@@ -47,6 +47,11 @@ func (f *AzurePublicIPAddressFixture) Build() armnetwork.PublicIPAddress {
 	return *f.pip
 }
 
+func (f *AzurePublicIPAddressFixture) WithID(id string) *AzurePublicIPAddressFixture {
+	f.pip.ID = ptr.To(id)
+	return f
+}
+
 func (f *AzurePublicIPAddressFixture) WithTag(key, value string) *AzurePublicIPAddressFixture {
 	f.pip.Tags[key] = ptr.To(value)
 	return f
@@ -54,5 +59,10 @@ func (f *AzurePublicIPAddressFixture) WithTag(key, value string) *AzurePublicIPA
 
 func (f *AzurePublicIPAddressFixture) WithAddress(address string) *AzurePublicIPAddressFixture {
 	f.pip.Properties.IPAddress = ptr.To(address)
+	return f
+}
+
+func (f *AzurePublicIPAddressFixture) WithIPVersion(version armnetwork.IPVersion) *AzurePublicIPAddressFixture {
+	f.pip.Properties.PublicIPAddressVersion = ptr.To(version)
 	return f
 }
