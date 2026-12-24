@@ -3087,10 +3087,9 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 		}
 	} else {
 		var (
-			previousZone []*string
-			isFipChanged bool
-			subnet       *armnetwork.Subnet
-			existsSubnet bool
+			previousZones = make(map[bool][]*string)
+			subnet        *armnetwork.Subnet
+			existsSubnet  bool
 		)
 
 		if isInternal {
@@ -3132,7 +3131,7 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 				}
 			}
 
-			isFipChanged, err = az.isFrontendIPChanged(ctx, clusterName, config, service, lbFrontendIPConfigNames[isIPv6], subnet)
+			isFipChanged, err := az.isFrontendIPChanged(ctx, clusterName, config, service, lbFrontendIPConfigNames[isIPv6], subnet)
 			if err != nil {
 				return nil, toDeleteConfigs, false, err
 			}
@@ -3141,7 +3140,9 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 				toDeleteConfigs = append(toDeleteConfigs, newConfigs[i])
 				newConfigs = append(newConfigs[:i], newConfigs[i+1:]...)
 				dirtyConfigs = true
-				previousZone = config.Zones
+				if isInternal {
+					previousZones[isIPv6] = config.Zones
+				}
 			}
 		}
 
@@ -3213,6 +3214,7 @@ func (az *Cloud) reconcileFrontendIPConfigs(
 			}
 
 			if isInternal {
+				previousZone, isFipChanged := previousZones[isIPv6]
 				if err := az.getFrontendZones(ctx, newConfig, previousZone, isFipChanged, serviceName, lbFrontendIPConfigNames[isIPv6]); err != nil {
 					logger.Error(err, "failed to getFrontendZones", "service", serviceName, "wantLb", wantLb)
 					return err
@@ -3252,16 +3254,9 @@ func (az *Cloud) getFrontendZones(
 	serviceName, lbFrontendIPConfigName string,
 ) error {
 	logger := log.FromContextOrBackground(ctx).WithName("getFrontendZones")
-	if !isFipChanged { // fetch zone information from API for new frontends
-		// only add zone information for new internal frontend IP configurations for standard load balancer not deployed to an edge zone.
-		location := az.Location
-		zones, err := az.getRegionZonesBackoff(ctx, location)
-		if err != nil {
-			return err
-		}
-		if az.UseStandardLoadBalancer() && len(zones) > 0 && !az.HasExtendedLocation() {
-			fipConfig.Zones = zones
-		}
+	if !isFipChanged {
+		// Azure manages zone redundancy for new internal frontends.
+		fipConfig.Zones = nil
 	} else {
 		if previousZone == nil { // keep the existing zone information for existing frontends
 			logger.V(2).Info("setting zone to nil", "service", serviceName, "lbFrontendIPConfig", lbFrontendIPConfigName)

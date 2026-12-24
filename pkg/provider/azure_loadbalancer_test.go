@@ -32,6 +32,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	"golang.org/x/text/cases"
@@ -52,6 +53,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/providerclient/mock_providerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/securitygroupclient/mock_securitygroupclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachinescalesetclient/mock_virtualmachinescalesetclient"
@@ -6574,6 +6576,9 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 	internalLBEmptyFrontend.Properties.FrontendIPConfigurations = []*armnetwork.FrontendIPConfiguration{}
 	expectedInternalLBNewFrontend := getTestLoadBalancerDualStack(ptr.To("testCluster-internal"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), internalService, "Standard")
 	convertToInternalLB(expectedInternalLBNewFrontend, internalService)
+	for _, frontend := range expectedInternalLBNewFrontend.Properties.FrontendIPConfigurations {
+		frontend.Zones = nil
+	}
 
 	// Internal LB with other frontend configs.
 	internalLBOtherFrontend := getTestLoadBalancerDualStack(ptr.To("testCluster-internal"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("aservice1"), internalService, "Standard")
@@ -6893,7 +6898,15 @@ func TestReconcileLoadBalancerCommon(t *testing.T) {
 			if test.expectLBUpdate {
 				expectLBUpdateCount++
 			}
-			mockLBsClient.EXPECT().CreateOrUpdate(gomock.Any(), az.getLoadBalancerResourceGroup(), gomock.Any(), gomock.Any()).Return(nil, nil).Times(expectLBUpdateCount)
+			mockLBsClient.EXPECT().CreateOrUpdate(gomock.Any(), az.getLoadBalancerResourceGroup(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, updatedLB armnetwork.LoadBalancer) (*armnetwork.LoadBalancer, error) {
+					if test.existingLB == internalLBEmptyFrontend {
+						for _, frontend := range updatedLB.Properties.FrontendIPConfigurations {
+							assert.Nil(t, frontend.Zones, "New internal frontend PUT must omit zones")
+						}
+					}
+					return nil, nil
+				}).Times(expectLBUpdateCount)
 			if test.expectLBDeleted {
 				mockLBsClient.EXPECT().Delete(gomock.Any(), az.getLoadBalancerResourceGroup(), *test.existingLB.Name).Return(nil).Times(1)
 			}
@@ -9467,6 +9480,65 @@ func compareStrings(s0, s1 []string) bool {
 	return ss0.Equal(ss1)
 }
 
+func TestEnsurePublicIPExistsUsesPublicIPCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mappings      []*armresources.ZoneMapping
+		expectedZones []*string
+	}{
+		{
+			name: "excludes VM-only zone 4",
+			mappings: []*armresources.ZoneMapping{{
+				Location: ptr.To("East US 2"),
+				Zones:    to.SliceOfPtrs("1", "2", "3"),
+			}},
+			expectedZones: to.SliceOfPtrs("1", "2", "3"),
+		},
+		{name: "absent mappings do not fall back to VM zones"},
+		{
+			name: "empty zones do not fall back to VM zones",
+			mappings: []*armresources.ZoneMapping{{
+				Location: ptr.To("East US 2"),
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			az := GetTestCloud(ctrl)
+			az.Location = "eastus2"
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			az.regionZonesMap = nil
+
+			providerClient := mock_providerclient.NewMockInterface(ctrl)
+			providerClient.EXPECT().GetProvider(gomock.Any(), consts.NetworkProviderNamespace).
+				Return(&armresources.Provider{ResourceTypes: []*armresources.ProviderResourceType{{
+					ResourceType: ptr.To(consts.PublicIPAddressResourceType),
+					ZoneMappings: tc.mappings,
+				}}}, nil)
+			providerClient.EXPECT().GetVirtualMachineSupportedZones(gomock.Any()).
+				Return(map[string][]*string{"eastus2": to.SliceOfPtrs("1", "2", "3", "4")}, nil).Times(0)
+			repo, err := zone.NewRepo(providerClient)
+			if !assert.NoError(t, err) {
+				return
+			}
+			az.zoneRepo = repo
+
+			client := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
+			client.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{}, nil).AnyTimes()
+			client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "pip1", gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+					assert.Equal(t, tc.expectedZones, pip.Zones)
+					return &pip, nil
+				})
+			client.EXPECT().Get(gomock.Any(), "rg", "pip1", gomock.Any()).Return(&armnetwork.PublicIPAddress{}, nil)
+
+			service := getTestService("test1", v1.ProtocolTCP, nil, false, 80)
+			_, err = az.ensurePublicIPExists(context.Background(), &service, "pip1", "", "", false, false, false)
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestEnsurePublicIPExistsCommon(t *testing.T) {
 	// Builds a pip tags annotation that tries to set every controller-owned tag key.
 	reservedTagKeysAnnotation := func(transform func(string) string) string {
@@ -11475,7 +11547,7 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 		status                    *v1.LoadBalancerStatus
 		getZoneError              error
 		regionZonesMap            map[string][]string
-		expectedZones             []*string
+		expectedIPv4Zones         []*string
 		expectedDirty             bool
 		expectedIPv4              *string
 		expectedIPv6              *string
@@ -11491,20 +11563,19 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 			expectedDirty:             true,
 		},
 		{
-			description:               "reconcileFrontendIPConfigs should reconcile the zones for the new internal fip config",
+			description:               "reconcileFrontendIPConfigs should omit zones for new internal frontends",
 			service:                   getInternalTestServiceDualStack("test", 80),
 			existingFrontendIPConfigs: []*armnetwork.FrontendIPConfiguration{},
 			existingPIPV4:             &armnetwork.PublicIPAddress{Name: ptr.To("testCluster-atest"), Location: ptr.To("eastus")},
 			existingPIPV6:             &armnetwork.PublicIPAddress{Name: ptr.To("testCluster-atest-IPv6"), Location: ptr.To("eastus")},
 			regionZonesMap:            map[string][]string{"westus": {"1", "2", "3"}, "eastus": {"1", "2"}},
-			expectedZones:             to.SliceOfPtrs("1", "2", "3"),
 			expectedDirty:             true,
 		},
 		{
-			description:  "reconcileFrontendIPConfigs should report an error if failed to get zones",
-			service:      getInternalTestServiceDualStack("test", 80),
-			getZoneError: errors.New("get zone failed"),
-			expectedErr:  errors.New("get zone failed"),
+			description:   "reconcileFrontendIPConfigs should not discover zones for new internal frontends",
+			service:       getInternalTestServiceDualStack("test", 80),
+			getZoneError:  errors.New("get zone failed"),
+			expectedDirty: true,
 		},
 		{
 			description: "reconcileFrontendIPConfigs should use the nil zones of the existing frontend",
@@ -11550,8 +11621,8 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 					Zones: to.SliceOfPtrs("1"),
 				},
 			},
-			expectedZones: to.SliceOfPtrs("1"),
-			expectedDirty: true,
+			expectedIPv4Zones: to.SliceOfPtrs("1"),
+			expectedDirty:     true,
 		},
 		{
 			description: "reconcileFrontendIPConfigs should reuse the existing private IP for internal services when subnet does not change",
@@ -11603,7 +11674,11 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 				&armnetwork.Subnet{ID: ptr.To("subnet0"), Properties: &armnetwork.SubnetPropertiesFormat{AddressPrefixes: to.SliceOfPtrs("1.2.3.4/31", "2001::1/127")}}, nil).MaxTimes(1)
 
 			zoneMock := cloud.zoneRepo.(*zone.MockRepository)
-			zoneMock.EXPECT().ListZones(gomock.Any()).Return(map[string][]string{}, tc.getZoneError).MaxTimes(2)
+			if requiresInternalLoadBalancer(&tc.service) {
+				zoneMock.EXPECT().ListZones(gomock.Any()).Times(0)
+			} else {
+				zoneMock.EXPECT().ListZones(gomock.Any()).Return(map[string][]string{}, tc.getZoneError).MaxTimes(2)
+			}
 
 			service := tc.service
 			isDualStack := isServiceDualStack(&service)
@@ -11621,8 +11696,10 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 			assert.Equal(t, tc.expectedDirty, dirty)
 
 			for _, fip := range lb.Properties.FrontendIPConfigurations {
-				if strings.EqualFold(ptr.Deref(fip.Name, ""), defaultLBFrontendIPConfigName) {
-					assert.Equal(t, tc.expectedZones, fip.Zones)
+				if strings.EqualFold(ptr.Deref(fip.Name, ""), lbFrontendIPConfigNames[false]) {
+					assert.Equal(t, tc.expectedIPv4Zones, fip.Zones)
+				} else if strings.EqualFold(ptr.Deref(fip.Name, ""), lbFrontendIPConfigNames[true]) {
+					assert.Nil(t, fip.Zones)
 				}
 			}
 
@@ -11642,6 +11719,65 @@ func TestReconcileZonesForFrontendIPConfigs(t *testing.T) {
 			}
 			checkExpectedIP(false, tc.expectedIPv4)
 			checkExpectedIP(true, tc.expectedIPv6)
+		})
+	}
+}
+
+func TestInternalFrontendZoneReplacementByFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		existing    []bool // true for IPv6
+		requestedV4 string
+		wantV6Zones []*string
+	}{
+		{"replace IPv6, IPv4 first", []bool{false, true}, "10.0.0.7", to.SliceOfPtrs("2")},
+		{"replace IPv6, IPv6 first", []bool{true, false}, "10.0.0.7", to.SliceOfPtrs("2")},
+		{"replace IPv4 and add IPv6", []bool{false}, "10.0.0.8", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := GetTestCloud(gomock.NewController(t))
+			service := getInternalTestServiceDualStack("test", 80)
+			setServiceLoadBalancerIP(&service, tc.requestedV4)
+			setServiceLoadBalancerIP(&service, "2001:db8::8")
+			names := cloud.getFrontendIPConfigNames(&service)
+			net := &armnetwork.Subnet{ID: ptr.To("subnet0")}
+			cloud.subnetRepo.(*subnet.MockRepository).EXPECT().Get(gomock.Any(), "rg", "vnet", "subnet").Return(net, nil)
+			lb := getTestLoadBalancer(ptr.To("lb"), ptr.To("rg"), ptr.To("testCluster"), ptr.To("testCluster"), service, "standard")
+			var frontends []*armnetwork.FrontendIPConfiguration
+			for _, isIPv6 := range tc.existing {
+				ip, z := "10.0.0.7", "1"
+				if isIPv6 {
+					ip, z = "2001:db8::7", "2"
+				}
+				frontends = append(frontends, &armnetwork.FrontendIPConfiguration{
+					Name: ptr.To(names[isIPv6]), Zones: to.SliceOfPtrs(z),
+					Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{PrivateIPAddress: ptr.To(ip), Subnet: net},
+				})
+			}
+			lb.Properties.FrontendIPConfigurations = frontends
+
+			_, _, dirty, err := cloud.reconcileFrontendIPConfigs(context.Background(), "testCluster", &service, lb, nil, true, names)
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.True(t, dirty)
+			got := map[string]*armnetwork.FrontendIPConfiguration{}
+			for _, fip := range lb.Properties.FrontendIPConfigurations {
+				got[*fip.Name] = fip
+			}
+			if v4 := got[names[false]]; assert.NotNil(t, v4) {
+				assert.Equal(t, to.SliceOfPtrs("1"), v4.Zones)
+				assert.Equal(t, ptr.To(tc.requestedV4), v4.Properties.PrivateIPAddress)
+			}
+			if v6 := got[names[true]]; assert.NotNil(t, v6) {
+				assert.Equal(t, tc.wantV6Zones, v6.Zones)
+				assert.Equal(t, &armnetwork.FrontendIPConfigurationPropertiesFormat{
+					PrivateIPAddress:          ptr.To("2001:db8::8"),
+					PrivateIPAddressVersion:   ptr.To(armnetwork.IPVersionIPv6),
+					PrivateIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
+					Subnet:                    net,
+				}, v6.Properties)
+			}
 		})
 	}
 }
