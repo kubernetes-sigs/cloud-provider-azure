@@ -19,6 +19,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/cache"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/privatelinkservice"
@@ -461,7 +463,13 @@ func TestReconcilePrivateLinkService(t *testing.T) {
 			defer ctrl.Finish()
 
 			az := GetTestCloud(ctrl)
-			service := getTestServiceWithAnnotation("test", test.annotations, false, 80)
+			service := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				WithUID("test").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithAnnotations(maps.Clone(test.annotations)).
+				Build()
 			fipConfig := &armnetwork.FrontendIPConfiguration{
 				Name: ptr.To("fipConfig"),
 				ID:   ptr.To("fipConfigID"),
@@ -533,7 +541,9 @@ func TestGetPLSResourceGroup(t *testing.T) {
 	}
 	for i, test := range testCases {
 		az := GetTestCloud(ctrl)
-		service := getTestServiceWithAnnotation("test", test.annotations, false, 80)
+		service := fixture.NewFixture().Kubernetes().Service().
+			WithAnnotations(maps.Clone(test.annotations)).
+			Build()
 		rg := az.getPLSResourceGroup(&service)
 		assert.Equal(t, test.expectedRG, rg, "TestCase[%d]: %s", i, test.desc)
 	}
@@ -623,7 +633,7 @@ func TestSafeDeletePLS(t *testing.T) {
 		mockPLSRepo.EXPECT().DeletePEConnection(gomock.Any(), "rg", "testpls", "pe1").Return(nil).Times(1)
 		mockPLSRepo.EXPECT().DeletePEConnection(gomock.Any(), "rg", "testpls", "pe2").Return(nil).Times(1)
 		mockPLSRepo.EXPECT().Delete(gomock.Any(), "rg", "testpls", gomock.Any()).Return(nil).Times(1)
-		service := getTestService("test1", v1.ProtocolTCP, nil, false, 80)
+		service := fixture.NewFixture().Kubernetes().Service().Build()
 		rerr := az.safeDeletePLS(context.Background(), test.pls, &service)
 		assert.Equal(t, test.expectedError, rerr != nil, "TestCase[%d]: %s", i, test.desc)
 	}
@@ -827,7 +837,10 @@ func TestCheckPrivateLinkServiceNameConflict(t *testing.T) {
 			defer ctrl.Finish()
 
 			az := GetTestCloud(ctrl)
-			service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+			service := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(metav1.NamespaceDefault).
+				WithName("test").
+				Build()
 
 			mockPLSRepo := az.plsRepo.(*privatelinkservice.MockRepository)
 			mockPLSRepo.EXPECT().List(gomock.Any(), "rg").Return(test.existingPLS, test.listErr).Times(1)
