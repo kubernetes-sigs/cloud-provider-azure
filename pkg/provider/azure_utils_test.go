@@ -1519,6 +1519,14 @@ func TestGetResourceByIPFamily(t *testing.T) {
 	}
 }
 
+func TestFrontendIPInvalidPublicIPReference(t *testing.T) {
+	az := GetTestCloud(gomock.NewController(t))
+	for _, id := range []*string{nil, ptr.To("not-an-arm-id")} {
+		_, _, err := az.frontendPublicIPInfo(context.Background(), &armnetwork.PublicIPAddress{ID: id})
+		assert.ErrorContains(t, err, "failed to extract resource group")
+	}
+}
+
 func TestIsFIPIPv6(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1574,7 +1582,48 @@ func TestIsFIPIPv6(t *testing.T) {
 			expectedIsIPv6: true,
 		},
 		{
-			desc: "enpty ip families",
+			desc: "IPv6 frontend before downgrade to IPv4",
+			svc:  v1.Service{Spec: v1.ServiceSpec{IPFamilies: []v1.IPFamily{v1.IPv4Protocol}}},
+			fip: &armnetwork.FrontendIPConfiguration{
+				Name:       ptr.To("atest"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{PrivateIPAddress: ptr.To("2001:db8::4")},
+			},
+			expectedIsIPv6: true,
+		},
+		{
+			desc: "public IPv4 version overrides IPv6 suffix",
+			svc:  v1.Service{Spec: v1.ServiceSpec{IPFamilies: []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol}}},
+			fip: &armnetwork.FrontendIPConfiguration{
+				Name: ptr.To("atest-IPv6"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
+					PublicIPAddress: &armnetwork.PublicIPAddress{Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+						PublicIPAddressVersion: ptr.To(armnetwork.IPVersionIPv4),
+					}},
+				},
+			},
+		},
+		{
+			desc: "subnet without allocated IP defaults to IPv4 during IPv6-only downgrade",
+			svc:  v1.Service{Spec: v1.ServiceSpec{IPFamilies: []v1.IPFamily{v1.IPv6Protocol}}},
+			fip: &armnetwork.FrontendIPConfiguration{
+				Name:       ptr.To("atest"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{Subnet: &armnetwork.Subnet{}},
+			},
+			expectedIsIPv6: false,
+		},
+		{
+			desc: "unallocated public IP falls back to the managed suffix",
+			svc:  v1.Service{Spec: v1.ServiceSpec{IPFamilies: []v1.IPFamily{v1.IPv4Protocol}}},
+			fip: &armnetwork.FrontendIPConfiguration{
+				Name: ptr.To("atest-IPv6"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{
+					PublicIPAddress: &armnetwork.PublicIPAddress{Properties: &armnetwork.PublicIPAddressPropertiesFormat{IPAddress: ptr.To("")}},
+				},
+			},
+			expectedIsIPv6: true,
+		},
+		{
+			desc: "empty ip families",
 			svc: v1.Service{
 				Spec: v1.ServiceSpec{
 					IPFamilies: []v1.IPFamily{},
@@ -1587,7 +1636,7 @@ func TestIsFIPIPv6(t *testing.T) {
 		tc := tc
 		t.Run(tc.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
-			isIPv6, err := az.isFIPIPv6(&tc.svc, tc.fip)
+			isIPv6, err := az.isFIPIPv6(context.Background(), &tc.svc, tc.fip, nil)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedIsIPv6, isIPv6)
 		})

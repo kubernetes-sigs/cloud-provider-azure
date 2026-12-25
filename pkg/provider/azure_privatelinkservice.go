@@ -51,15 +51,9 @@ func (az *Cloud) reconcilePrivateLinkService(
 	isinternal := requiresInternalLoadBalancer(service)
 	_, _, fipIPVersion := az.serviceOwnsFrontendIP(ctx, fipConfig, service)
 	serviceName := getServiceName(service)
-	var isIPv6 bool
-	var err error
-	if fipIPVersion != nil {
-		isIPv6 = *fipIPVersion == armnetwork.IPVersionIPv6
-	} else {
-		if isIPv6, err = az.isFIPIPv6(service, fipConfig); err != nil {
-			logger.Error(err, "failed to get FIP IP family", "service", serviceName)
-			return false, err
-		}
+	isIPv6, err := az.isFIPIPv6(ctx, service, fipConfig, fipIPVersion)
+	if err != nil {
+		return false, err
 	}
 	createPLS := wantPLS && serviceRequiresPLS(service)
 	isDualStack := isServiceDualStack(service)
