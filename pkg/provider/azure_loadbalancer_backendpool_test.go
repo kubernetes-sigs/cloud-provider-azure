@@ -43,6 +43,7 @@ import (
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient/mock_interfaceclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
@@ -533,14 +534,19 @@ func TestEnsureHostsInPoolNodeIP(t *testing.T) {
 				"vmss-1": utilsets.NewString("5.6.7.8"),
 			}
 
-			service := getTestServiceDualStack("svc-1", v1.ProtocolTCP, nil, 80)
-			service.UID = currentSvcUID
+			namespace := tc.namespace
+			if namespace == "" {
+				namespace = metav1.NamespaceDefault
+			}
+			serviceFixture := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace(namespace).
+				WithName("svc-1").
+				WithUID(currentSvcUID).
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol)
 			if tc.local {
-				service.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyTypeLocal
+				serviceFixture.WithExternalTrafficPolicy(v1.ServiceExternalTrafficPolicyLocal)
 			}
-			if tc.namespace != "" {
-				service.Namespace = tc.namespace
-			}
+			service := serviceFixture.Build()
 			err := bi.EnsureHostsInPool(context.Background(), &service, nodes, "", "", "kubernetes", "kubernetes", tc.backendPool)
 			assert.NoError(t, err)
 			if tc.expectedBackendPool != nil {
@@ -623,7 +629,7 @@ func TestReconcileBackendPoolsNodeIPConfig(t *testing.T) {
 	az.excludeLoadBalancerNodes = utilsets.NewString("k8s-agentpool1-00000000")
 
 	bc := newBackendPoolTypeNodeIPConfig(az)
-	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	_, _, _, err := bc.ReconcileBackendPools(context.TODO(), testClusterName, &svc, &lb)
 	assert.NoError(t, err)
 	ctrl.Finish()
@@ -687,7 +693,7 @@ func TestReconcileBackendPoolsNodeIPConfigRemoveIPConfig(t *testing.T) {
 	mockVMSet.EXPECT().EnsureBackendPoolDeleted(gomock.Any(), gomock.Any(), []string{backendPoolID}, gomock.Any(), wantPools, false).Return(false, nil)
 
 	bc := newBackendPoolTypeNodeIPConfig(az)
-	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	var logs strings.Builder
 	ctx := log.NewContext(t.Context(), funcr.New(func(_, message string) { fmt.Fprintln(&logs, message) }, funcr.Options{Verbosity: 2}))
 	_, _, updatedLB, err := bc.ReconcileBackendPools(ctx, testClusterName, &svc, &lb)
@@ -699,6 +705,8 @@ func TestReconcileBackendPoolsNodeIPConfigRemoveIPConfig(t *testing.T) {
 }
 
 func TestReconcileBackendPoolsNodeIPConfigCleanup(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	const (
 		excludedNodeName      = "excluded-node"
 		excludedIPConfigID    = "excluded"
@@ -738,8 +746,8 @@ func TestReconcileBackendPoolsNodeIPConfigCleanup(t *testing.T) {
 		lookupErrorIPConfigID: {nodeName: "k8s-agentpool1-00000000", err: lookupErr},
 		cacheErrorIPConfigID:  {err: cacheErr},
 	}
-	ipv4Service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
-	dualStackService := getTestServiceDualStack("test", v1.ProtocolTCP, nil, 80)
+	ipv4Service := k8sFx.Service().WithIPFamilies(v1.IPv4Protocol).Build()
+	dualStackService := k8sFx.Service().WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).Build()
 	ipv4Pool := pool{name: testClusterName, ipConfigIDs: []string{excludedIPConfigID}}
 	ipv6Pool := pool{name: getBackendPoolName(testClusterName, consts.IPVersionIPv6), ipConfigIDs: []string{detachedNICIPConfigID, missingNICIPConfigID}}
 
@@ -848,6 +856,8 @@ func TestReconcileBackendPoolsNodeIPConfigCleanup(t *testing.T) {
 }
 
 func TestReconcileBackendPoolsNodeIPConfigDualStackCleanup(t *testing.T) {
+	k8sFx := fixture.NewFixture().Kubernetes()
+
 	const (
 		poolIDPrefix       = "/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/" + testClusterName + "/backendAddressPools/"
 		ipv4ServicePoolID  = poolIDPrefix + testClusterName
@@ -862,7 +872,7 @@ func TestReconcileBackendPoolsNodeIPConfigDualStackCleanup(t *testing.T) {
 		missingNIC             = "missing-nic"
 	)
 
-	dualStackService := getTestServiceDualStack("test", v1.ProtocolTCP, nil, 80)
+	dualStackService := k8sFx.Service().WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).Build()
 	for _, tc := range []struct {
 		name                     string
 		service                  v1.Service
@@ -899,7 +909,7 @@ func TestReconcileBackendPoolsNodeIPConfigDualStackCleanup(t *testing.T) {
 		},
 		{
 			name:           "IPv4-only Service: remove the shared pools from the primary IPv4 and secondary IPv6 configurations",
-			service:        getTestService("test", v1.ProtocolTCP, nil, false, 80),
+			service:        k8sFx.Service().WithIPFamilies(v1.IPv4Protocol).Build(),
 			nicsInIPv4Pool: []string{excludedWorkerNIC, otherEligibleWorkerNIC},
 			nicsInIPv6Pool: []string{excludedWorkerNIC, otherEligibleWorkerNIC},
 			extraNICConfigs: []*armnetwork.InterfaceIPConfiguration{{
@@ -1076,7 +1086,7 @@ func TestReconcileBackendPoolsNodeIPConfigPreConfigured(t *testing.T) {
 	az.VMSet = mockVMSet
 	az.PreConfiguredBackendPoolLoadBalancerTypes = consts.PreConfiguredBackendPoolLoadBalancerTypesAll
 
-	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	bc := newBackendPoolTypeNodeIPConfig(az)
 	preConfigured, changed, updatedLB, err := bc.ReconcileBackendPools(context.TODO(), testClusterName, &svc, &lb)
 	assert.True(t, preConfigured)
@@ -1097,7 +1107,7 @@ func TestReconcileBackendPoolsNodeIPToIPConfig(t *testing.T) {
 	mockLBClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
 
 	bc := newBackendPoolTypeNodeIPConfig(az)
-	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	_, _, _, err := bc.ReconcileBackendPools(context.TODO(), testClusterName, &svc, lb)
 	assert.Contains(t, err.Error(), "create or update LB backend pool error")
 
@@ -1172,7 +1182,7 @@ func TestReconcileBackendPoolsNodeIP(t *testing.T) {
 
 	bi := newBackendPoolTypeNodeIP(az)
 
-	service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	service := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 
 	_, _, updatedLB, err := bi.ReconcileBackendPools(context.TODO(), "kubernetes", &service, lb)
 	assert.Equal(t, armnetwork.LoadBalancer{}, *updatedLB)
@@ -1210,7 +1220,7 @@ func TestReconcileBackendPoolsNodeIPEmptyPool(t *testing.T) {
 	az.VMSet = mockVMSet
 	bi := newBackendPoolTypeNodeIP(az)
 
-	service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	service := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 
 	_, _, updatedLB, err := bi.ReconcileBackendPools(context.TODO(), "kubernetes", &service, lb)
 	assert.Equal(t, armnetwork.LoadBalancer{}, *updatedLB)
@@ -1231,7 +1241,7 @@ func TestReconcileBackendPoolsNodeIPPreConfigured(t *testing.T) {
 	mockVMSet.EXPECT().GetPrimaryVMSetName().Return("k8s-agentpool1-00000000").AnyTimes()
 	az.VMSet = mockVMSet
 
-	service := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	service := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	bi := newBackendPoolTypeNodeIP(az)
 	preConfigured, changed, updatedLB, err := bi.ReconcileBackendPools(context.TODO(), "kubernetes", &service, lb)
 	assert.True(t, preConfigured)
@@ -1255,7 +1265,7 @@ func TestReconcileBackendPoolsNodeIPConfigToIP(t *testing.T) {
 	az := GetTestCloud(ctrl)
 	az.VMSet = mockVMSet
 	bi := newBackendPoolTypeNodeIP(az)
-	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	_, _, _, err := bi.ReconcileBackendPools(context.TODO(), testClusterName, &svc, &lb)
 	assert.Contains(t, err.Error(), "delete LB backend pool error")
 
@@ -1298,7 +1308,7 @@ func TestReconcileBackendPoolsNodeIPConfigToIPWithMigrationAPI(t *testing.T) {
 	az.MultipleStandardLoadBalancerConfigurations = []config.MultipleStandardLoadBalancerConfiguration{{Name: "kubernetes"}}
 
 	bi := newBackendPoolTypeNodeIP(az)
-	svc := getTestService("test", v1.ProtocolTCP, nil, false, 80)
+	svc := fixture.NewFixture().Kubernetes().Service().WithIPFamilies(v1.IPv4Protocol).Build()
 	_, _, _, err := bi.ReconcileBackendPools(context.TODO(), testClusterName, &svc, &lb)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "error")
@@ -1485,7 +1495,7 @@ func TestGetBackendPrivateIPsNodeIPConfig(t *testing.T) {
 	}
 	az.VMSet = mockVMSet
 	bc := newBackendPoolTypeNodeIPConfig(az)
-	svc := getTestService("svc1", "TCP", nil, false)
+	svc := fixture.NewFixture().Kubernetes().Service().Build()
 	ipv4, ipv6 := bc.GetBackendPrivateIPs(context.TODO(), testClusterName, &svc, &lb)
 	assert.Equal(t, []string{"1.2.3.4"}, ipv4)
 	assert.Equal(t, []string{"fe80::1"}, ipv6)
@@ -1495,7 +1505,7 @@ func TestGetBackendPrivateIPsNodeIP(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	svc := getTestService("svc1", "TCP", nil, false) // isIPv6 doesn't matter.
+	svc := fixture.NewFixture().Kubernetes().Service().Build()
 	testcases := []struct {
 		desc         string
 		lb           *armnetwork.LoadBalancer

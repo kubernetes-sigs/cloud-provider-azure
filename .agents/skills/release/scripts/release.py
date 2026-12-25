@@ -17,16 +17,28 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import os
 import json
 import re
-import shlex
-import shutil
 import subprocess
 import sys
 import time
 import tempfile
 from pathlib import Path
+
+# Importing release_utils would create __pycache__ and fail the clean-worktree check.
+sys.dont_write_bytecode = True
+# release_utils.py lives in the create-release-note-doc-pr skill.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "create-release-note-doc-pr" / "scripts"))
+from release_utils import (  # noqa: E402
+    CommandError,
+    ensure_command,
+    load_github_env,
+    parse_remote_owner_repo,
+    print_cmd,
+    release_note_env,
+    resolve_bash,
+    run,
+)
 
 
 EXPECTED_ASSETS = [
@@ -45,72 +57,12 @@ EXPECTED_ASSETS = [
 STABLE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 
 
-class CommandError(RuntimeError):
-    pass
-
-
 def err(message: str) -> None:
     print(f"[ERROR] {message}", file=sys.stderr)
 
 
 def info(message: str) -> None:
     print(f"[INFO] {message}", file=sys.stderr)
-
-
-def quote_cmd(cmd: list[str]) -> str:
-    return " ".join(shlex.quote(part) for part in cmd)
-
-
-def print_cmd(cmd: list[str]) -> None:
-    print(f"+ {quote_cmd(cmd)}")
-
-
-def run(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str] | None = None,
-    dry_run: bool = False,
-    capture: bool = False,
-) -> str:
-    if dry_run:
-        print_cmd(cmd)
-        return ""
-
-    proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=capture)
-    if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip()
-        stdout = (proc.stdout or "").strip()
-        details = stderr or stdout or f"command exited {proc.returncode}"
-        raise CommandError(f"{quote_cmd(cmd)}: {details}")
-    return (proc.stdout or "").rstrip("\n")
-
-
-def ensure_command(name: str) -> None:
-    if shutil.which(name) is None:
-        raise CommandError(f"Required command not found in PATH: {name}")
-
-
-def load_github_env(repo_root: Path) -> dict[str, str]:
-    # Release-note generation now runs locally in the skill, so resolve the same
-    # GitHub token sources the docs helper uses and prefer automatic toolchain
-    # upgrades over the workflow's fixed runner Go version.
-    env = os.environ.copy()
-    if env.get("GITHUB_TOKEN"):
-        env.setdefault("GOTOOLCHAIN", "auto")
-        return env
-    if env.get("GH_TOKEN"):
-        env["GITHUB_TOKEN"] = env["GH_TOKEN"]
-        env.setdefault("GOTOOLCHAIN", "auto")
-        return env
-
-    token = subprocess.run(["gh", "auth", "token"], cwd=repo_root, text=True, capture_output=True)
-    if token.returncode == 0 and token.stdout.strip():
-        env["GITHUB_TOKEN"] = token.stdout.strip()
-        env.setdefault("GOTOOLCHAIN", "auto")
-        return env
-
-    raise CommandError("Could not resolve GitHub token. Provide GITHUB_TOKEN, GH_TOKEN, or run 'gh auth login'.")
 
 
 def ensure_repo_root() -> Path:
@@ -130,21 +82,6 @@ def validate_tag(tag: str) -> None:
         raise CommandError(f"Expected stable tag in the form vX.Y.Z, got {tag!r}.")
 
 
-def parse_remote_owner_repo(repo_root: Path, remote: str) -> str:
-    remote_url = run(["git", "-C", str(repo_root), "remote", "get-url", remote], cwd=repo_root, capture=True)
-    normalized = remote_url.removesuffix(".git")
-    patterns = (
-        r"^git@[^:]+:([^/]+)/([^/]+)$",
-        r"^https?://[^/]+/([^/]+)/([^/]+)$",
-        r"^ssh://git@[^/]+/([^/]+)/([^/]+)$",
-    )
-    for pattern in patterns:
-        match = re.match(pattern, normalized)
-        if match:
-            return f"{match.group(1)}/{match.group(2)}"
-    raise CommandError(f"Could not derive owner/repo from remote {remote!r}. Pass --github-repo explicitly.")
-
-
 def resolve_github_repo(repo_root: Path, remote: str, explicit_repo: str) -> str:
     if explicit_repo:
         return explicit_repo
@@ -155,7 +92,7 @@ def resolve_github_repo(repo_root: Path, remote: str, explicit_repo: str) -> str
     )
     if remote_check.returncode != 0:
         raise CommandError(f"Remote {remote!r} does not exist.")
-    return parse_remote_owner_repo(repo_root, remote)
+    return parse_remote_owner_repo(repo_root, remote, hint="Pass --github-repo explicitly.")
 
 
 def build_create_release_tags_cmd(
@@ -331,12 +268,12 @@ def download_workflow_artifacts(repo_root: Path, github_repo: str, run_id: str, 
     run(["gh", "run", "download", run_id, "-R", github_repo, "-D", str(download_dir)], cwd=repo_root, dry_run=dry_run)
 
 
-def generate_release_notes(repo_root: Path, tag: str, notes_file: Path, *, github_env: dict[str, str], dry_run: bool = False) -> None:
+def generate_release_notes(repo_root: Path, tag: str, notes_file: Path, *, bash: str, github_env: dict[str, str], dry_run: bool = False) -> None:
     notes_file.parent.mkdir(parents=True, exist_ok=True)
     run(
-        ["./hack/generate-release-note.sh", tag, str(notes_file)],
+        [bash, "./hack/generate-release-note.sh", tag, str(notes_file)],
         cwd=repo_root,
-        env=github_env,
+        env=release_note_env(github_env),
         dry_run=dry_run,
     )
 
@@ -497,7 +434,7 @@ def prepare_release(
         print("[OK] Dry run: would wait for the workflow run, download artifacts, and create or update the draft release:")
         print_cmd(["gh", "run", "watch", "<run-id>", "-R", github_repo, "--exit-status", "--compact"])
         print_cmd(["gh", "run", "download", "<run-id>", "-R", github_repo, "-D", "<artifacts-dir>"])
-        print_cmd(["./hack/generate-release-note.sh", tag, "<release-notes.md>"])
+        print_cmd(["bash", "./hack/generate-release-note.sh", tag, "<release-notes.md>"])
         print_cmd(
             [
                 "gh",
@@ -534,6 +471,8 @@ def prepare_release(
 
     ensure_command("gh")
     ensure_command("git")
+    # Check this before pushing the tag; release notes are generated after the build.
+    bash = resolve_bash()
     output = run(tag_cmd, cwd=repo_root, capture=True)
     if output:
         print(output)
@@ -550,6 +489,8 @@ def prepare_release(
     run(["gh", "run", "watch", run_id, "-R", github_repo, "--exit-status", "--compact"], cwd=repo_root)
 
     github_env = load_github_env(repo_root)
+    # Prefer automatic toolchain upgrades over the workflow's fixed runner Go version.
+    github_env.setdefault("GOTOOLCHAIN", "auto")
     with tempfile.TemporaryDirectory(prefix=f"release-{tag}-") as temp_dir:
         # Keep all intermediate files ephemeral; the draft release on GitHub is
         # the durable handoff between `prepare` and `publish`.
@@ -559,7 +500,7 @@ def prepare_release(
 
         download_workflow_artifacts(repo_root, github_repo, run_id, artifacts_dir)
         artifact_paths = [find_downloaded_asset(artifacts_dir, asset) for asset in EXPECTED_ASSETS]
-        generate_release_notes(repo_root, tag, notes_file, github_env=github_env)
+        generate_release_notes(repo_root, tag, notes_file, bash=bash, github_env=github_env)
         ensure_draft_release(repo_root, github_repo, tag, notes_file)
         upload_release_assets(repo_root, github_repo, tag, artifact_paths)
 

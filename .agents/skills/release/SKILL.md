@@ -74,6 +74,8 @@ python3 <SKILL_DIR>/scripts/release.py publish \
   waits for the build to finish, downloads the workflow artifacts, generates the
   release notes locally, creates or updates the draft release, uploads the
   assets, and verifies the draft contents.
+- `prepare` needs `bash` and `go` in `PATH` and checks them before pushing the
+  tag. On Windows, put Git Bash before WSL's `bash`, or run everything in WSL.
 - `publish` keeps latest-release handling explicit. `--latest auto` marks the
   release as latest only when its `major.minor` series is the highest stable
   series currently published.

@@ -33,6 +33,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
@@ -460,7 +461,7 @@ func TestServiceOwnsRuleSharedProbe(t *testing.T) {
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			az := GetTestCloud(ctrl)
-			svc := getTestService("test", v1.ProtocolTCP, nil, false)
+			svc := fixture.NewFixture().Kubernetes().Service().WithUID("test").Build()
 			assert.True(t, az.serviceOwnsRule(&svc, consts.SharedProbeName))
 		})
 	}

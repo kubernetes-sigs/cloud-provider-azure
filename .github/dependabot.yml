@@ -261,7 +261,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -275,28 +277,7 @@ updates:
       - "approved"
     groups:
       all:
-        applies-to: version-updates
-        patterns:
-        - "*"
-        update-types:
-        - "patch"
-        - "minor"
-        - "major"
-  - package-ecosystem: "docker"
-    directory: "/health-probe-proxy"
-    schedule:
-      interval: "weekly"
-      time: "01:00"
-      timezone: "Asia/Shanghai"
-    labels:
-      - "area/dependency"
-      - "release-note-none"
-      - "ok-to-test"
-      - "kind/cleanup"
-      - "lgtm"
-      - "approved"
-    groups:
-      all:
+        group-by: dependency-name
         applies-to: version-updates
         patterns:
         - "*"
@@ -384,7 +365,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -400,6 +383,7 @@ updates:
       - "release-1.37"
     groups:
       all:
+        group-by: dependency-name
         applies-to: version-updates
         patterns:
         - "*"
@@ -465,7 +449,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -481,6 +467,7 @@ updates:
       - "release-1.36"
     groups:
       all:
+        group-by: dependency-name
         applies-to: version-updates
         patterns:
         - "*"
@@ -546,7 +533,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -562,6 +551,7 @@ updates:
       - "release-1.35"
     groups:
       all:
+        group-by: dependency-name
         applies-to: version-updates
         patterns:
         - "*"
@@ -627,7 +617,9 @@ updates:
         - "minor"
         - "major"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/health-probe-proxy"
     schedule:
       interval: "weekly"
       time: "01:00"
@@ -643,6 +635,7 @@ updates:
       - "release-1.34"
     groups:
       all:
+        group-by: dependency-name
         applies-to: version-updates
         patterns:
         - "*"

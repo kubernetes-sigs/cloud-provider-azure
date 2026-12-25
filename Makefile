@@ -21,8 +21,6 @@ PKG_CONFIG=.pkg_config
 AKSENGINE_VERSION ?= master
 ENABLE_GIT_COMMAND ?= true
 TEST_RESULTS_DIR=testResults
-# manifest name under tests/e2e/k8s-azure/manifest
-TEST_MANIFEST ?= linux
 # build hyperkube image when specified
 K8S_BRANCH ?=
 #The test args for Kubernetes e2e tests
