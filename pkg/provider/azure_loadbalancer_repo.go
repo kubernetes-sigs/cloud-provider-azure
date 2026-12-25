@@ -225,30 +225,9 @@ func (az *Cloud) DeleteLBBackendPool(ctx context.Context, lbName, backendPoolNam
 	logger := log.FromContextOrBackground(ctx).WithName("DeleteLBBackendPool")
 	logger.V(4).Info("deleting backend pool in LB", "backendPoolName", backendPoolName, "loadBalancerName", lbName)
 	err := az.NetworkClientFactory.GetBackendAddressPoolClient().Delete(ctx, az.getLoadBalancerResourceGroup(), lbName, backendPoolName)
-	if err == nil {
-		// Invalidate the cache right after updating
-		_ = az.lbCache.Delete(lbName)
-		return nil
-	}
-
-	var rerr *azcore.ResponseError
-	if !errors.As(err, &rerr) {
-		return err
-	}
-	// Invalidate the cache because ETAG precondition mismatch.
-	if rerr.StatusCode == http.StatusPreconditionFailed {
-		logger.V(3).Info("LoadBalancer cache is cleanup because of http.StatusPreconditionFailed", "loadBalancerName", lbName)
-		_ = az.lbCache.Delete(lbName)
-	}
-
-	retryErrorMessage := rerr.Error()
-	// Invalidate the cache because another new operation has canceled the current request.
-	if strings.Contains(strings.ToLower(retryErrorMessage), consts.OperationCanceledErrorMessage) {
-		logger.V(3).Info("LoadBalancer cache is cleanup because CreateOrUpdate is canceled by another operation", "loadBalancerName", lbName)
-		_ = az.lbCache.Delete(lbName)
-	}
-
-	return rerr
+	// A polling failure doesn't mean Azure didn't delete the pool.
+	_ = az.lbCache.Delete(lbName)
+	return err
 }
 
 func cleanupSubnetInFrontendIPConfigurations(lb *armnetwork.LoadBalancer) armnetwork.LoadBalancer {
