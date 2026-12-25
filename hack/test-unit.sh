@@ -29,3 +29,8 @@ done
   # health-probe-proxy is not vendored, so ignore any inherited -mod=vendor.
   go test -mod=readonly -v -race ./...
 )
+
+(
+  cd tests
+  go test -v -race ./e2e/utils
+)
