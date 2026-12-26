@@ -182,21 +182,18 @@ func (d *delayedRouteUpdater) updateRoutes(ctx context.Context) {
 				break
 			}
 		}
-		// After removing the matched routes (if any), loop again to remove the outdated routes,
-		// whose name and IP addresses may not match but target the same node.
-		for i := len(routes) - 1; i >= 0; i-- {
-			existingRoute := routes[i]
-			// remove all routes that target the node when the operation is delete
-			if strings.HasPrefix(ptr.Deref(existingRoute.Name, ""), ptr.Deref(rt.route.Name, "")) {
-				if rt.operation == routeOperationDelete {
+		if rt.operation == routeOperationDelete {
+			// Outdated routes may still target the same node under a different suffix.
+			for i := len(routes) - 1; i >= 0; i-- {
+				if strings.HasPrefix(ptr.Deref(routes[i].Name, ""), ptr.Deref(rt.route.Name, "")) {
 					routes = append(routes[:i], routes[i+1:]...)
 					dirty = true
 					logger.V(2).Info("found outdated route targeting node, removing it", "route", ptr.Deref(rt.route.Name, ""), "node", rt.nodeName)
 				}
 			}
-		}
-		if rt.operation == routeOperationDelete && !dirty {
-			logger.Info("route to be deleted does not match any of the existing route", "route", ptr.Deref(rt.route.Name, ""))
+			if !dirty {
+				logger.Info("route to be deleted does not match any of the existing route", "route", ptr.Deref(rt.route.Name, ""))
+			}
 		}
 
 		// Add missing routes if the operation is add.
