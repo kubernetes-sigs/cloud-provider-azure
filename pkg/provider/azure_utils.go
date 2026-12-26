@@ -289,13 +289,7 @@ func isNodeInVMSSVMCache(nodeName string, vmssVMCache azcache.Resource) bool {
 			e.Lock.Lock()
 			data := e.Data
 			if data != nil {
-				data.(*sync.Map).Range(func(vmName, _ interface{}) bool {
-					if vmName != nil && vmName.(string) == nodeName {
-						isInCache = true
-						return false
-					}
-					return true
-				})
+				_, isInCache = data.(*sync.Map).Load(nodeName)
 			}
 			e.Lock.Unlock()
 		}
