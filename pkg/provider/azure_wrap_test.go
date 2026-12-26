@@ -57,6 +57,11 @@ func TestExtractNotFound(t *testing.T) {
 }
 
 func TestIsNodeUnmanaged(t *testing.T) {
+	withoutInformer := &Cloud{unmanagedNodes: utilsets.NewString("node1")}
+	unmanaged, err := withoutInformer.IsNodeUnmanaged("node1")
+	assert.NoError(t, err)
+	assert.False(t, unmanaged)
+
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -70,7 +75,7 @@ func TestIsNodeUnmanaged(t *testing.T) {
 		{
 			name:           "unmanaged node should return true",
 			unmanagedNodes: utilsets.NewString("node1", "node2"),
-			node:           "node1",
+			node:           "NODE1",
 			expected:       true,
 		},
 		{

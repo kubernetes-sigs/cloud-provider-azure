@@ -58,12 +58,17 @@ func checkResourceExistsFromError(err error) (bool, error) {
 // Those nodes includes on-prem or VMs from other clouds. They will not be added to load balancer
 // backends. Azure routes and managed disks are also not supported for them.
 func (az *Cloud) IsNodeUnmanaged(nodeName string) (bool, error) {
-	unmanagedNodes, err := az.GetUnmanagedNodes()
-	if err != nil {
-		return false, err
+	if az.nodeInformerSynced == nil {
+		return false, nil
 	}
 
-	return unmanagedNodes.Has(nodeName), nil
+	// A single membership check can use the live set under the read lock.
+	az.nodeCachesLock.RLock()
+	defer az.nodeCachesLock.RUnlock()
+	if !az.nodeInformerSynced() {
+		return false, fmt.Errorf("node informer is not synced when trying to GetUnmanagedNodes")
+	}
+	return az.unmanagedNodes.Has(nodeName), nil
 }
 
 // IsNodeUnmanagedByProviderID returns true if the node is not managed by Azure cloud provider.
