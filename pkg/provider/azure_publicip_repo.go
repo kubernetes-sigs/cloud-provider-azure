@@ -42,6 +42,8 @@ import (
 )
 
 var (
+	pipResourceGroupRE = regexp.MustCompile(strings.ToLower(`/subscriptions/(?:.*)/resourceGroups/(.+)/providers/Microsoft.Network/publicIPAddresses/(?:.*)`))
+
 	azureReservedIPPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("100.64.0.0/10"),
 		netip.MustParsePrefix("168.63.129.16/32"),
@@ -283,8 +285,7 @@ func getExpectedPIPFromListByIPAddress(pips []*armnetwork.PublicIPAddress, ip st
 }
 
 func getPIPRGFromID(pipIDLower string) (string, error) {
-	re := regexp.MustCompile(strings.ToLower(`/subscriptions/(?:.*)/resourceGroups/(.+)/providers/Microsoft.Network/publicIPAddresses/(?:.*)`))
-	matches := re.FindStringSubmatch(pipIDLower)
+	matches := pipResourceGroupRE.FindStringSubmatch(pipIDLower)
 	if len(matches) != 2 {
 		return "", fmt.Errorf("failed to extract resource group name from public IP ID %s", pipIDLower)
 	}
