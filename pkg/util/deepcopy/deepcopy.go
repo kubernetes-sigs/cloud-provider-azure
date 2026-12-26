@@ -109,6 +109,13 @@ func copyCustomimpl(from, to reflect.Value) {
 			copyCustomimpl(from.Field(i), to.Field(i))
 		}
 
+	case reflect.Array:
+		// Keep unexported struct fields when copying the array's exported data.
+		to.Set(from)
+		for i := 0; i < from.Len(); i++ {
+			copyCustomimpl(from.Index(i), to.Index(i))
+		}
+
 	case reflect.Slice:
 		if from.IsNil() {
 			return
