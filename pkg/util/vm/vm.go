@@ -33,7 +33,7 @@ func GetVMPowerState(vmName string, vmStatuses []*armcompute.InstanceViewStatus)
 	for _, status := range vmStatuses {
 		state := ptr.Deref(status.Code, "")
 		if stringutils.HasPrefixCaseInsensitive(state, consts.VMPowerStatePrefix) {
-			return strings.TrimPrefix(state, consts.VMPowerStatePrefix)
+			return state[len(consts.VMPowerStatePrefix):]
 		}
 	}
 

@@ -42,6 +42,21 @@ func TestGetVMPowerState(t *testing.T) {
 			expected: "Running",
 		},
 		{
+			name: "should preserve the value after a lowercase power state prefix",
+			vmStatuses: []*armcompute.InstanceViewStatus{
+				{Code: ptr.To("ProvisioningState/succeeded")},
+				{Code: ptr.To("powerstate/Stopped")},
+			},
+			expected: "Stopped",
+		},
+		{
+			name: "should strip a mixed-case power state prefix",
+			vmStatuses: []*armcompute.InstanceViewStatus{
+				{Code: ptr.To("pOwErStAtE/deallocated")},
+			},
+			expected: "deallocated",
+		},
+		{
 			name: "should return unknown when there is no power state status",
 			vmStatuses: []*armcompute.InstanceViewStatus{
 				{Code: ptr.To("foo")},
