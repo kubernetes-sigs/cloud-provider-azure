@@ -6,7 +6,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
-	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.27.1
+	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.27.3
 )
 
 require (
