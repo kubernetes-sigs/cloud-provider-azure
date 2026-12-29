@@ -63,6 +63,10 @@ invalidate B's cache after A's update succeeds.
 | LB removal (`elbRemoved`) | PIP cache (full reinit) | `pkg/provider/azure_loadbalancer_repo.go` | Reinitializes `pipCache` entirely via `newPIPCache()` |
 
 **Pattern (LB → PIP):**
+
+Frontend family lookups reuse only version/address metadata within one
+reconciliation, even when `disableAPICallCache` is set. This does not replace
+`pipCache` invalidation or provide a PIP object for writes.
 ```go
 // Only external LBs affect PIPs. Internal LB changes (subnet/private IP) don't.
 if fipChanged && !requiresInternalLoadBalancer(service) {
