@@ -294,6 +294,8 @@ func WaitCreatePIP(azureTestClient *AzureTestClient, ipName, rgName string, ipPa
 	})
 	if err == nil {
 		pip.Tags = cleanupTags(pip.Tags, UnwantedTagKeys)
+	} else if cleanupErr := DeletePIPWithRetry(azureTestClient, ipName, rgName); cleanupErr != nil {
+		err = errors.Join(err, fmt.Errorf("failed to clean up public IP %q after creation polling failed: %w", ipName, cleanupErr))
 	}
 	return pip, err
 }
