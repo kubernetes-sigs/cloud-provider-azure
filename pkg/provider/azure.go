@@ -827,6 +827,17 @@ func (az *Cloud) updateNodeCaches(prevNode, newNode *v1.Node) {
 			az.excludeLoadBalancerNodes.Insert(prevNode.Name)
 			az.nodesWithCorrectLoadBalancerByPrimaryVMSet.Delete(strings.ToLower(prevNode.Name))
 			delete(az.nodePrivateIPs, strings.ToLower(prevNode.Name))
+
+			// Azure can give the IP of a deleted VM to a new node before the old node object is
+			// removed. Keep the IP mapped to the node that still has it.
+			for _, address := range getNodePrivateIPAddresses(prevNode) {
+				for nodeName, privateIPs := range az.nodePrivateIPs {
+					if privateIPs.Has(address) {
+						az.nodePrivateIPToNodeNameMap[address] = nodeName
+						break
+					}
+				}
+			}
 		}
 	}
 
