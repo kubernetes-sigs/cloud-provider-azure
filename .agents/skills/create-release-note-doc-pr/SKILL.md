@@ -23,8 +23,8 @@ python3 <SKILL_DIR>/scripts/create_release_note_doc_pr.py --tag v1.35.7
 
 - Clean git working tree
 - `gh` CLI installed and authenticated
-- `bash` and `go` in `PATH` unless using `--no-generate`. On Windows, put
-  Git Bash before WSL's `bash`, or run everything in WSL
+- `bash`, `go`, `jq`, and `curl` in `PATH` unless using `--no-generate`.
+  On Windows, put Git Bash before WSL's `bash`, or run everything in WSL
 - GitHub token available through `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`
 
 Default remote behavior:
@@ -42,7 +42,9 @@ Default remote behavior:
 3. Checks whether an open PR already exists for the branch
 4. Fetches the base branch and creates `doc/release-note-<tag>` from it
 5. Runs `bash ./hack/generate-release-note.sh <tag> <temp-output> true` by
-   default
+   default. The script includes nested Go module changes in the existing
+   Dependencies lists (`RELEASE_NOTE_EXTRA_MODULES`, default
+   `health-probe-proxy`), alongside the upstream tool's root-module changes.
 6. Validates the generated docs content and sets `url: "/blog/<tag>/"` in its
    YAML front matter before commit, including with `--no-generate`. Keeps the
    `date` metadata for display and sorting; it no longer determines the URL

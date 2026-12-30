@@ -18,6 +18,9 @@ OUTPUT=${2:-release-notes.md}
 UPDATE_SITE=${3:-false}
 
 RELEASE_NOTES_VERSION=v0.21.1
+SCRIPT_ROOT=$(dirname "${BASH_SOURCE[0]}")
+# Nested Go modules included in the release notes' dependency lists.
+EXTRA_MODULES=${RELEASE_NOTE_EXTRA_MODULES:-health-probe-proxy}
 
 install_cli() {
   GOPATH_BIN="$(go env GOPATH)/bin"
@@ -41,15 +44,15 @@ generate() {
   BRANCH=$3
   echo "Generating release notes for ${FROM_TAG}..${TO_TAG} on branch ${BRANCH}"
 
-  rm -f ${OUTPUT}
+  rm -f "${OUTPUT}"
   release-notes generate \
     --repo=cloud-provider-azure \
     --org=kubernetes-sigs \
-    --branch=${BRANCH} \
-    --start-rev=${FROM_TAG} \
-    --end-rev=${TO_TAG} \
+    --branch="${BRANCH}" \
+    --start-rev="${FROM_TAG}" \
+    --end-rev="${TO_TAG}" \
     --markdown-links=true \
-    --output=${OUTPUT}
+    --output="${OUTPUT}"
 
   if [[ ! -s "${OUTPUT}" ]]; then
     echo "ERROR: release-notes did not produce output at ${OUTPUT}" >&2
@@ -57,11 +60,19 @@ generate() {
     exit 1
   fi
 
+  local notes
+  local -a modules
+  read -r -a modules <<< "${EXTRA_MODULES}"
+  if ! notes=$(bash "${SCRIPT_ROOT}/generate-module-dependency-notes.sh" "${OUTPUT}" "${FROM_TAG}" "${TO_TAG}" "${modules[@]}"); then
+    echo "ERROR: failed to generate nested module dependency notes" >&2
+    exit 1
+  fi
+
   read -r -d '' HEAD <<EOF
 Full Changelog: [${FROM_TAG}..${TO_TAG}](https://github.com/kubernetes-sigs/cloud-provider-azure/compare/${FROM_TAG}...${TO_TAG})
 EOF
 
-  echo -e "${HEAD}\n\n$(cat ${OUTPUT})" > ${OUTPUT}
+  printf '%s\n\n%s\n' "${HEAD}" "${notes}" > "${OUTPUT}" || return 1
 
   if [[ "${UPDATE_SITE}" = "true" ]]; then
     echo "Generating site content for ${TO_TAG}: content/en/blog/releases/${TO_TAG}.md"
@@ -73,7 +84,7 @@ date: $(date '+%Y-%m-%d')
 description: Cloud Provider Azure ${TO_TAG}
 ---
 EOF
-    echo -e "${SITE_HEAD}\n$(cat ${OUTPUT})" > content/en/blog/releases/${TO_TAG}.md
+    printf '%s\n\n%s\n\n%s\n' "${SITE_HEAD}" "${HEAD}" "${notes}" > "content/en/blog/releases/${TO_TAG}.md"
   fi
 }
 
@@ -83,6 +94,7 @@ help() {
   echo "  output: output file, default to release-notes.md."
   echo "  update_site: update site content, default to false."
   echo "  GITHUB_TOKEN: The GitHub token to use for API requests. (required environment variable)"
+  echo "  RELEASE_NOTE_EXTRA_MODULES: Space-separated nested module dirs to diff, default to health-probe-proxy."
   echo "Example: $0 v1.21.0"
   echo "Example: $0 v1.21.0 release-notes.md true"
 }
@@ -113,7 +125,7 @@ main() {
   fi
   END_TAG=${RELEASE}
 
-  generate ${START_TAG} ${END_TAG} ${BRANCH}
+  generate "${START_TAG}" "${END_TAG}" "${BRANCH}"
 }
 
 main
