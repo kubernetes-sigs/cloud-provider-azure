@@ -1468,16 +1468,17 @@ func TestAddNodeIPAddressesToBackendPoolWithMissingNodeNames(t *testing.T) {
 		nodePrivateIPToNodeNameMap: map[string]string{"10.0.0.1": "Node1"},
 	}
 	bp := buildTestLoadBalancerBackendPoolWithIPs(testClusterName, nil)
-	assert.True(t, az.addNodeIPAddressesToBackendPool(bp, []string{"10.0.0.1", "10.0.0.2"}))
+	assert.True(t, az.addNodeIPAddressesToBackendPool(bp, []string{"10.0.0.1", "10.0.0.2", "fd00::2"}))
 	addresses := bp.Properties.LoadBalancerBackendAddresses
-	if !assert.Len(t, addresses, 2) {
+	if !assert.Len(t, addresses, 3) {
 		return
 	}
 	assert.Equal(t, "Node1", ptr.Deref(addresses[0].Name, ""))
 	assert.Equal(t, "10.0.0.1", ptr.Deref(addresses[0].Properties.IPAddress, ""))
-	assert.NotNil(t, addresses[1].Name)
-	assert.Equal(t, "", ptr.Deref(addresses[1].Name, ""))
+	assert.Equal(t, "10.0.0.2", ptr.Deref(addresses[1].Name, ""))
 	assert.Equal(t, "10.0.0.2", ptr.Deref(addresses[1].Properties.IPAddress, ""))
+	assert.Equal(t, "fd00--2", ptr.Deref(addresses[2].Name, ""))
+	assert.Equal(t, "fd00::2", ptr.Deref(addresses[2].Properties.IPAddress, ""))
 }
 
 func TestGetBackendPrivateIPsNodeIPConfig(t *testing.T) {

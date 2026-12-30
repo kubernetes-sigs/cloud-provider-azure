@@ -346,3 +346,60 @@ func TestUpdateNodeCachesPrivateIPs(t *testing.T) {
 	assert.Empty(t, nodeName)
 	assert.False(t, found)
 }
+
+func TestUpdateNodeCachesReusedPrivateIP(t *testing.T) {
+	newTestNode := func(name string, ips ...string) *v1.Node {
+		node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		for _, ip := range ips {
+			node.Status.Addresses = append(node.Status.Addresses, v1.NodeAddress{Type: v1.NodeInternalIP, Address: ip})
+		}
+		return node
+	}
+	// newNode gets the IPv4 address of oldNode while the oldNode object still exists.
+	oldNode := newTestNode("old-node", "10.0.0.1", "fd00::1")
+	newNode := newTestNode("new-node", "10.0.0.1", "fd00::2")
+
+	for _, tc := range []struct {
+		name   string
+		events func(az *Cloud)
+	}{
+		{
+			name: "new node is added last",
+			events: func(az *Cloud) {
+				az.updateNodeCaches(nil, oldNode)
+				az.updateNodeCaches(nil, newNode)
+			},
+		},
+		{
+			name: "old node is updated after the new node is added",
+			events: func(az *Cloud) {
+				az.updateNodeCaches(nil, oldNode)
+				az.updateNodeCaches(nil, newNode)
+				az.updateNodeCaches(oldNode, oldNode)
+			},
+		},
+		{
+			name: "old node is added last",
+			events: func(az *Cloud) {
+				az.updateNodeCaches(nil, newNode)
+				az.updateNodeCaches(nil, oldNode)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			az := GetTestCloud(gomock.NewController(t))
+			tc.events(az)
+
+			az.updateNodeCaches(oldNode, nil)
+			nodeName, found := az.getNodeNameByPrivateIP("10.0.0.1")
+			assert.True(t, found)
+			assert.Equal(t, "new-node", nodeName)
+			_, found = az.getNodeNameByPrivateIP("fd00::1")
+			assert.False(t, found)
+
+			az.updateNodeCaches(newNode, nil)
+			_, found = az.getNodeNameByPrivateIP("10.0.0.1")
+			assert.False(t, found)
+		})
+	}
+}
