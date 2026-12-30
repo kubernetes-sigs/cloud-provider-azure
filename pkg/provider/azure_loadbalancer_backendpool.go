@@ -75,6 +75,156 @@ func isLBBackendPoolsExisting(lbBackendPoolNames map[bool]string, bpName *string
 	return found, isIPv6
 }
 
+// A default pool is shared across Services. Check both directions of the
+// resource links, including rules not managed by the controller.
+func unusedBackendPool(lb *armnetwork.LoadBalancer, name, id string) *armnetwork.BackendAddressPool {
+	for _, pool := range lb.Properties.BackendAddressPools {
+		if pool == nil || !strings.EqualFold(ptr.Deref(pool.Name, ""), name) || !strings.EqualFold(ptr.Deref(pool.ID, ""), id) {
+			continue
+		}
+		p := pool.Properties
+		if p == nil || len(p.LoadBalancingRules) != 0 || len(p.InboundNatRules) != 0 ||
+			p.OutboundRule != nil || len(p.OutboundRules) != 0 || len(p.TunnelInterfaces) != 0 {
+			return nil
+		}
+		referencesPool := func(ref *armnetwork.SubResource) bool {
+			return ref == nil || ptr.Deref(ref.ID, "") == "" || strings.EqualFold(*ref.ID, id)
+		}
+		for _, rule := range lb.Properties.LoadBalancingRules {
+			if rule == nil || rule.Properties == nil {
+				return nil
+			}
+			r := rule.Properties
+			if r.BackendAddressPool == nil && len(r.BackendAddressPools) == 0 {
+				return nil
+			}
+			if (r.BackendAddressPool != nil && referencesPool(r.BackendAddressPool)) || slices.ContainsFunc(r.BackendAddressPools, referencesPool) {
+				return nil
+			}
+		}
+		for _, rule := range lb.Properties.OutboundRules {
+			if rule == nil || rule.Properties == nil || referencesPool(rule.Properties.BackendAddressPool) {
+				return nil
+			}
+		}
+		for _, rule := range lb.Properties.InboundNatRules {
+			if rule == nil || rule.Properties == nil || (rule.Properties.BackendAddressPool != nil && referencesPool(rule.Properties.BackendAddressPool)) {
+				return nil
+			}
+		}
+		return pool
+	}
+	return nil
+}
+
+// staleLBError reports that cleanup changed Azure state but could not re-read
+// the load balancer, so continuing would use stale pools and ETags.
+type staleLBError struct{ error }
+
+func (e staleLBError) Unwrap() error { return e.error }
+
+// cleanupUnusedBackendPools is best-effort: a pool that cannot be removed is
+// logged and skipped so it does not block the rest of the reconciliation. It
+// returns an error only when the load balancer cannot be refreshed after a change.
+func (az *Cloud) cleanupUnusedBackendPools(ctx context.Context, clusterName string, service *v1.Service, lb *armnetwork.LoadBalancer, wantLB, fresh bool) (*armnetwork.LoadBalancer, error) {
+	if az.isBackendPoolPreConfigured(service) || (!az.IsLBBackendPoolTypeNodeIPConfig() && !az.IsLBBackendPoolTypeNodeIP()) {
+		return lb, nil
+	}
+	v4, v6 := getIPFamiliesEnabled(service)
+	if wantLB && v4 && v6 {
+		return lb, nil
+	}
+	lbName := *lb.Name
+	logger := log.FromContextOrBackground(ctx).WithName("cleanupUnusedBackendPools").WithValues("service", getServiceName(service), "lbName", lbName)
+	names := az.getBackendPoolNamesForService(service, clusterName)
+	ids := az.getBackendPoolIDsForService(service, clusterName, lbName)
+	for _, ipv6 := range []bool{false, true} {
+		if wantLB && ((ipv6 && v6) || (!ipv6 && v4)) {
+			continue
+		}
+		current, currentFresh, err := az.cleanupUnusedBackendPool(ctx, clusterName, service, lb, fresh, names[ipv6], ids[ipv6])
+		var stale staleLBError
+		if errors.As(err, &stale) {
+			return nil, err
+		}
+		if err != nil {
+			logger.Error(err, "Could not clean up unused backend pool", "backendPoolID", ids[ipv6])
+		}
+		lb, fresh = current, currentFresh
+	}
+	return lb, nil
+}
+
+// cleanupUnusedBackendPool returns the latest known load balancer and whether
+// it still matches Azure. Errors other than staleLBError leave a usable load balancer.
+func (az *Cloud) cleanupUnusedBackendPool(ctx context.Context, clusterName string, service *v1.Service, lb *armnetwork.LoadBalancer, fresh bool, name, id string) (*armnetwork.LoadBalancer, bool, error) {
+	logger := log.FromContextOrBackground(ctx).WithName("cleanupUnusedBackendPool")
+	lbName := *lb.Name
+	refresh := func() (*armnetwork.LoadBalancer, error) {
+		current, exists, err := az.getAzureLoadBalancer(ctx, lbName, cache.CacheReadTypeForceRefresh)
+		if err != nil {
+			return nil, err
+		}
+		if !exists || current.Properties == nil {
+			return nil, fmt.Errorf("load balancer %q unavailable during backend pool cleanup", lbName)
+		}
+		return current, nil
+	}
+	pool := unusedBackendPool(lb, name, id)
+	if pool == nil {
+		return lb, fresh, nil
+	}
+	if !fresh {
+		// Nothing has changed yet, so the existing load balancer is still usable.
+		current, err := refresh()
+		if err != nil {
+			return lb, false, err
+		}
+		lb = current
+		if pool = unusedBackendPool(lb, name, id); pool == nil {
+			return lb, true, nil
+		}
+	}
+	if az.IsLBBackendPoolTypeNodeIPConfig() {
+		// VMSS models may reference a pool even when it has no instances.
+		vmSetName := az.mapLoadBalancerNameToVMSet(lbName, clusterName)
+		_, detachErr := az.VMSet.EnsureBackendPoolDeleted(ctx, service, []string{id}, vmSetName, []*armnetwork.BackendAddressPool{pool}, true)
+		_ = az.lbCache.Delete(lbName)
+		current, err := refresh()
+		if err != nil {
+			return nil, false, staleLBError{fmt.Errorf("refreshing load balancer after detaching backend pool %q: %w", id, errors.Join(detachErr, err))}
+		}
+		lb = current
+		if detachErr != nil {
+			return lb, true, fmt.Errorf("detaching backend pool %q: %w", id, detachErr)
+		}
+		if pool = unusedBackendPool(lb, name, id); pool == nil {
+			return lb, true, nil
+		}
+	}
+	if len(pool.Properties.BackendIPConfigurations) != 0 {
+		logger.V(2).Info(
+			"Skipped backend pool deletion because IP configurations are still attached",
+			"service", getServiceName(service), "lbName", lbName, "backendPoolID", id,
+		)
+		return lb, true, nil
+	}
+	deleteErr := az.DeleteLBBackendPool(ctx, lbName, name)
+	current, err := refresh()
+	if err != nil {
+		return nil, false, staleLBError{fmt.Errorf("refreshing load balancer after deleting backend pool %q: %w", id, errors.Join(deleteErr, err))}
+	}
+	if deleteErr != nil {
+		return current, true, fmt.Errorf("deleting unused backend pool %q: %w", id, deleteErr)
+	}
+	for _, remaining := range current.Properties.BackendAddressPools {
+		if remaining != nil && strings.EqualFold(ptr.Deref(remaining.Name, ""), name) {
+			return current, true, fmt.Errorf("backend pool %q still present after deletion", id)
+		}
+	}
+	return current, true, nil
+}
+
 func (bc *backendPoolTypeNodeIPConfig) ReconcileBackendPools(
 	ctx context.Context,
 	clusterName string,

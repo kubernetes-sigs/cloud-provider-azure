@@ -3090,6 +3090,24 @@ func TestEnsureVMSSInPool(t *testing.T) {
 	}
 }
 
+func TestEnsureBackendPoolDeletedMixedFamilyVMSS(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ss, err := NewTestScaleSet(ctrl)
+	if !assert.NoError(t, err) {
+		return
+	}
+	ss.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+	v4 := buildTestVMSSWithLB("ipv4", "ipv4-vm-", []string{testLBBackendpoolID0}, false)
+	dual := buildTestVMSSWithLB("dual", "dual-vm-", []string{testLBBackendpoolID0}, true)
+	client := ss.ComputeClientFactory.GetVirtualMachineScaleSetClient().(*mock_virtualmachinescalesetclient.MockInterface)
+	client.EXPECT().List(gomock.Any(), ss.ResourceGroup).Return([]*armcompute.VirtualMachineScaleSet{v4, dual}, nil)
+	client.EXPECT().Get(gomock.Any(), ss.ResourceGroup, "dual", nil).Return(dual, nil)
+	client.EXPECT().CreateOrUpdate(gomock.Any(), ss.ResourceGroup, "dual", gomock.Any()).Return(nil, nil)
+
+	err = ss.ensureBackendPoolDeletedFromVmssUniform(context.Background(), []string{testLBBackendpoolID0v6}, "")
+	assert.NoError(t, err)
+}
+
 func TestEnsureBackendPoolDeletedFromVMSetsExtendedLocation(t *testing.T) {
 	cases := []struct {
 		description      string
