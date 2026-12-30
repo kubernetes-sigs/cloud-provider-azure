@@ -1,4 +1,5 @@
 # Cluster API templates
+<!-- Temporary validation of the standalone CCM presubmit. -->
 
 Cluster templates and cloud configs used to create [CAPZ](https://github.com/kubernetes-sigs/cluster-api-provider-azure)
 clusters for testing cloud-provider-azure.
