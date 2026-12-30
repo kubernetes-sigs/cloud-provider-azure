@@ -114,3 +114,34 @@ func TestCopyVMSSEntryInSyncMap(t *testing.T) {
 	vmNameCopied := vmssEntryCopied.VirtualMachineScaleSet.Name
 	assert.Equal(t, vmNameOriginal, vmNameCopied)
 }
+
+func TestCopyArrayElements(t *testing.T) {
+	type entry struct {
+		Zones      []string
+		generation int
+	}
+	original := [2]entry{
+		{Zones: []string{"east"}, generation: 1},
+		{Zones: []string{"west"}, generation: 2},
+	}
+	copied := Copy(original).([2]entry)
+	assert.Equal(t, original, copied)
+
+	copied[1].Zones[0] = "north"
+	assert.Equal(t, "west", original[1].Zones[0])
+}
+
+func TestCopyArrayInSyncMap(t *testing.T) {
+	count := 3
+	original := &sync.Map{}
+	original.Store("counts", [2]*int{&count, nil})
+
+	copied := Copy(original).(*sync.Map)
+	value, ok := copied.Load("counts")
+	assert.True(t, ok)
+	counts := value.([2]*int)
+	assert.Equal(t, [2]*int{&count, nil}, counts)
+
+	*counts[0] = 5
+	assert.Equal(t, 3, count)
+}
