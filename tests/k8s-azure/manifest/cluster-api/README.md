@@ -44,6 +44,7 @@ These have no reference in test-infra but are still needed:
 |---|---|
 | `cloud-config-vmss-default.json` | IP-based load balancer, shared health probe and VMSS Flex jobs |
 | `cloud-config-vmss-multi-slb.json` | Multiple standard load balancer jobs |
+| `cloud-config-standalone.json` | Standalone VM E2E tests with `vmType` set to `standard` |
 
 ## Adding or removing a file
 
