@@ -645,7 +645,10 @@ func (az *Cloud) reconcilePLSTags(
 	clusterName *string,
 	service *v1.Service,
 ) bool {
-	configTags := parseTags(az.Tags, az.TagsMap)
+	configTags, droppedKeys := parseTags(az.Tags, az.TagsMap)
+	if len(droppedKeys) > 0 {
+		log.Background().WithName("reconcilePLSTags").V(2).Info("Found duplicate tag keys in cloud configuration", "droppedKeys", droppedKeys)
+	}
 	serviceName := getServiceName(service)
 
 	if existingPLS.Tags == nil {
@@ -656,14 +659,14 @@ func (az *Cloud) reconcilePLSTags(
 
 	// include the cluster name and service name tags when comparing
 	if v, ok := tags[consts.ClusterNameTagKey]; ok && v != nil {
-		configTags[consts.ClusterNameTagKey] = v
+		setTagCaseInsensitive(configTags, consts.ClusterNameTagKey, v)
 	} else {
-		configTags[consts.ClusterNameTagKey] = clusterName
+		setTagCaseInsensitive(configTags, consts.ClusterNameTagKey, clusterName)
 	}
 	if v, ok := tags[consts.OwnerServiceTagKey]; ok && v != nil {
-		configTags[consts.OwnerServiceTagKey] = v
+		setTagCaseInsensitive(configTags, consts.OwnerServiceTagKey, v)
 	} else {
-		configTags[consts.OwnerServiceTagKey] = &serviceName
+		setTagCaseInsensitive(configTags, consts.OwnerServiceTagKey, &serviceName)
 	}
 
 	tags, changed := az.reconcileTags(existingPLS.Tags, configTags)
