@@ -64,8 +64,6 @@ import (
 )
 
 const (
-	// ControllerStartJitter is the jitter value used when starting controller managers.
-	ControllerStartJitter = 1.0
 	// ConfigzName is the name used for register cloud-controller manager /configz, same with GroupName.
 	ConfigzName = "cloudcontrollermanager.config.k8s.io"
 )
@@ -454,8 +452,6 @@ func startControllers(ctx context.Context, controllerContext genericcontrollerma
 		}
 		controllerChecks = append(controllerChecks, check)
 		logger.Info("Started", "controller", controllerName)
-
-		time.Sleep(wait.Jitter(completedConfig.ComponentConfig.Generic.ControllerStartInterval.Duration, ControllerStartJitter))
 	}
 	if healthzHandler != nil {
 		healthzHandler.AddHealthChecker(controllerChecks...)
