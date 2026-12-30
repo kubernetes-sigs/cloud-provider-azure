@@ -595,7 +595,7 @@ func getTestBackendAddressPoolWithIPs(lbName, bpName string, ips []string) *armn
 	for _, ip := range ips {
 		if len(ip) > 0 {
 			bp.Properties.LoadBalancerBackendAddresses = append(bp.Properties.LoadBalancerBackendAddresses, &armnetwork.LoadBalancerBackendAddress{
-				Name: ptr.To(""),
+				Name: ptr.To(strings.ReplaceAll(ip, ":", "-")),
 				Properties: &armnetwork.LoadBalancerBackendAddressPropertiesFormat{
 					IPAddress: ptr.To(ip),
 				},

@@ -769,6 +769,10 @@ func (az *Cloud) addNodeIPAddressesToBackendPool(backendPool *armnetwork.Backend
 	for _, ipAddress := range nodeIPAddresses {
 		if !hasIPAddressInBackendPool(backendPool, ipAddress) {
 			name, _ := az.getNodeNameByPrivateIP(ipAddress)
+			if name == "" {
+				// Azure resource names cannot contain the colons of an IPv6 address.
+				name = strings.ReplaceAll(ipAddress, ":", "-")
+			}
 			logger.V(4).Info("adding node to the backend pool", "ip", ipAddress, "backendPoolName", ptr.Deref(backendPool.Name, ""))
 			addresses = append(addresses, &armnetwork.LoadBalancerBackendAddress{
 				Name: ptr.To(name),
