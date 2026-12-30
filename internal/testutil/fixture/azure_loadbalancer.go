@@ -25,9 +25,7 @@ func (f *AzureFixture) LoadBalancer() *AzureLoadBalancerFixture {
 	return &AzureLoadBalancerFixture{
 		lb: &armnetwork.LoadBalancer{
 			Name:       ptr.To("lb"),
-			Properties: &armnetwork.LoadBalancerPropertiesFormat{
-				// TODO
-			},
+			Properties: &armnetwork.LoadBalancerPropertiesFormat{},
 		},
 	}
 }
@@ -173,6 +171,16 @@ func (f *AzureLoadBalancingRuleFixture) WithProtocol(protocol armnetwork.Transpo
 
 func (f *AzureLoadBalancingRuleFixture) WithEnableTCPReset(enabled bool) *AzureLoadBalancingRuleFixture {
 	f.rule.Properties.EnableTCPReset = ptr.To(enabled)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithEnableFloatingIP(enabled bool) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.EnableFloatingIP = ptr.To(enabled)
+	return f
+}
+
+func (f *AzureLoadBalancingRuleFixture) WithDisableOutboundSnat(disabled bool) *AzureLoadBalancingRuleFixture {
+	f.rule.Properties.DisableOutboundSnat = ptr.To(disabled)
 	return f
 }
 
