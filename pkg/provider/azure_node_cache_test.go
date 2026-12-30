@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/internal/testutil/fixture"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/backendaddresspoolclient/mock_backendaddresspoolclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/loadbalancerclient/mock_loadbalancerclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -154,9 +155,11 @@ func TestNodeIPCacheConcurrentAccess(t *testing.T) {
 			excludedNode.Labels = map[string]string{v1.LabelNodeExcludeBalancers: ""}
 			excludedNode.Status.Addresses = []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.0.2"}}
 			az.updateNodeCaches(nil, excludedNode)
-			svc := getTestService("svc1", v1.ProtocolTCP, nil, false, 80)
-			svc.Namespace = "test"
-			svc.Spec.IPFamilies = []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol}
+			svc := fixture.NewFixture().Kubernetes().Service().
+				WithNamespace("test").
+				WithName("svc1").
+				WithIPFamilies(v1.IPv4Protocol, v1.IPv6Protocol).
+				Build()
 			az.endpointSlicesCache.Store("test/eps1", getTestEndpointSlice("eps1", "test", "svc1", "node1"))
 
 			// Yield between accesses so the other loop can run even on one CPU.
