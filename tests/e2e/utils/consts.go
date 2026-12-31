@@ -26,6 +26,7 @@ const (
 	TestSuiteLabelVMSS               = "VMSS"
 	TestSuiteLabelVMSSScale          = "VMSS-Scale"
 	TestSuiteLabelSpotVM             = "Spot-VM"
+	TestSuiteLabelStandaloneVM       = "Standalone-VM"
 	TestSuiteLabelKubenet            = "Kubenet"
 	TestSuiteLabelMultiGroup         = "Multi-Group"
 	TestSuiteLabelAvailabilitySet    = "AvailabilitySet"
@@ -52,5 +53,10 @@ const (
 	// LB backendpool config type, may be nodeIP
 	LBBackendPoolConfigType = "LB_BACKEND_POOL_CONFIG_TYPE"
 
-	TrueValue = "true"
+	ExpectStandaloneVMWorkers = "EXPECT_STANDALONE_VM_WORKERS"
+	WorkerMachineCount        = "WORKER_MACHINE_COUNT"
+	AzureResourceGroupEnv     = "AZURE_RESOURCE_GROUP"
+
+	TrueValue  = "true"
+	FalseValue = "false"
 )
