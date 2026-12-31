@@ -1132,6 +1132,42 @@ func TestServiceOwnsPublicIP(t *testing.T) {
 			expectedOwns: false,
 		},
 		{
+			desc: "false should be returned when cluster name doesn't match but the load balancer IP matches",
+			pip: &armnetwork.PublicIPAddress{
+				Name: ptr.To("pip1"),
+				Tags: map[string]*string{
+					consts.ServiceTagKey:  ptr.To("default/nginx"),
+					consts.ClusterNameKey: ptr.To("kubernetes"),
+				},
+				Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+					IPAddress: ptr.To("1.2.3.4"),
+				},
+			},
+			clusterName:             "k8s",
+			serviceName:             "web",
+			serviceLBIP:             "1.2.3.4",
+			expectedOwns:            false,
+			expectedUserAssignedPIP: false,
+		},
+		{
+			desc: "false should be returned when cluster name doesn't match but the pip name matches",
+			pip: &armnetwork.PublicIPAddress{
+				Name: ptr.To("pip1"),
+				Tags: map[string]*string{
+					consts.ServiceTagKey:  ptr.To("default/nginx"),
+					consts.ClusterNameKey: ptr.To("kubernetes"),
+				},
+				Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+					IPAddress: ptr.To("1.2.3.4"),
+				},
+			},
+			clusterName:             "k8s",
+			serviceName:             "web",
+			serviceLBName:           "pip1",
+			expectedOwns:            false,
+			expectedUserAssignedPIP: false,
+		},
+		{
 			desc: "false should be returned when cluster name matches while service name doesn't match",
 			pip: &armnetwork.PublicIPAddress{
 				Name: ptr.To("pip1"),
@@ -9001,6 +9037,218 @@ func TestSafeDeletePublicIP(t *testing.T) {
 	}
 }
 
+func TestReconcilePublicIPsManagedOwnership(t *testing.T) {
+	fx := fixture.NewFixture()
+	azureFx := fx.Azure()
+	k8sFx := fx.Kubernetes()
+
+	type pipUpdate struct {
+		resourceGroup string
+		name          string
+		serviceTag    string
+	}
+
+	testCases := []struct {
+		desc            string
+		service         v1.Service
+		pipByRG         map[string]*armnetwork.PublicIPAddress
+		wantLb          bool
+		expectedError   bool
+		expectedUpdates []pipUpdate
+	}{
+		{
+			desc: "ensure external LB: reject a PIP managed by another cluster even when the service tag matches",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, "other").
+					WithTag(consts.ServiceTagKey, "default/test1").
+					Build()),
+			},
+			wantLb:          true,
+			expectedError:   true,
+			expectedUpdates: nil,
+		},
+		{
+			desc: "ensure external LB: reject a PIP managed by another cluster even when the IP address matches",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, "other").
+					WithTag(consts.ServiceTagKey, "default/test2").
+					Build()),
+			},
+			wantLb:          true,
+			expectedError:   true,
+			expectedUpdates: nil,
+		},
+		{
+			desc: "ensure external LB: reject a PIP managed by another cluster even when the PIP name matches",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, "other").
+					WithTag(consts.ServiceTagKey, "default/test2").
+					Build()),
+			},
+			wantLb:          true,
+			expectedError:   true,
+			expectedUpdates: nil,
+		},
+		{
+			desc: "ensure external LB: bind a secondary service without recreating the shared PIP when IP tags differ",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithLoadBalancerIP(v1.IPv4Protocol, "1.2.3.4").
+				WithAnnotation(consts.ServiceAnnotationIPTagsForPublicIP, "FirstPartyUsage=/NonProd").
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, strings.ToUpper(testClusterName)).
+					WithTag(consts.ServiceTagKey, "default/test2").
+					Build()),
+			},
+			wantLb: true,
+			expectedUpdates: []pipUpdate{{
+				resourceGroup: "rg",
+				name:          "pip1",
+				serviceTag:    "default/test2,default/test1",
+			}},
+		},
+		{
+			desc: "ensure external LB: bind a secondary service to a PIP selected by name in the same cluster",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, testClusterName).
+					WithTag(consts.ServiceTagKey, "default/test2").
+					Build()),
+			},
+			wantLb: true,
+			expectedUpdates: []pipUpdate{{
+				resourceGroup: "rg",
+				name:          "pip1",
+				serviceTag:    "default/test2,default/test1",
+			}},
+		},
+		{
+			desc: "ensure internal LB: leave the named PIP unchanged when the service is not in the service tag",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				WithInternalEnabled().
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, testClusterName).
+					WithTag(consts.ServiceTagKey, "default/test2").
+					Build()),
+			},
+			wantLb:          true,
+			expectedUpdates: nil,
+		},
+		{
+			desc: "service deletion: leave the named PIP unchanged when the service is not in the service tag",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, testClusterName).
+					WithTag(consts.ServiceTagKey, "default/test2").
+					Build()),
+			},
+			wantLb:          false,
+			expectedUpdates: nil,
+		},
+		{
+			desc: "service deletion: unbind from the shared PIP in the cluster RG and skip the same-named PIP managed by another cluster",
+			service: k8sFx.Service().WithNamespace(metav1.NamespaceDefault).WithName("test1").
+				WithIPFamilies(v1.IPv4Protocol).
+				WithPIPName(v1.IPv4Protocol, "pip1").
+				WithLoadBalancerResourceGroup("rg-b").
+				Build(),
+			pipByRG: map[string]*armnetwork.PublicIPAddress{
+				"rg": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithID(expectedPIPID).
+					WithAddress("1.2.3.4").WithIPVersion(armnetwork.IPVersionIPv4).
+					WithTag(consts.ClusterNameKey, testClusterName).
+					WithTag(consts.ServiceTagKey, "default/test2,default/test1").
+					Build()),
+				"rg-b": ptr.To(azureFx.PublicIPAddress("pip1").
+					WithID("/subscriptions/subscription/resourceGroups/rg-b/providers/Microsoft.Network/publicIPAddresses/pip1").
+					WithTag(consts.ClusterNameKey, "other").
+					WithTag(consts.ServiceTagKey, "default/test1").
+					Build()),
+			},
+			wantLb: false,
+			expectedUpdates: []pipUpdate{{
+				resourceGroup: "rg",
+				name:          "pip1",
+				serviceTag:    "default/test2",
+			}},
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			az := GetTestCloud(gomock.NewController(t))
+			az.LoadBalancerSKU = consts.LoadBalancerSKUStandard
+			client := az.NetworkClientFactory.GetPublicIPAddressClient().(*mock_publicipaddressclient.MockInterface)
+			for rg, pip := range test.pipByRG {
+				client.EXPECT().List(gomock.Any(), rg).Return([]*armnetwork.PublicIPAddress{pip}, nil).MinTimes(1)
+				client.EXPECT().Get(gomock.Any(), rg, *pip.Name, nil).Return(pip, nil).AnyTimes()
+			}
+
+			var mu sync.Mutex
+			var updates []pipUpdate
+			client.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, rg, name string, updated armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					updates = append(updates, pipUpdate{
+						resourceGroup: rg,
+						name:          name,
+						serviceTag:    ptr.Deref(updated.Tags[consts.ServiceTagKey], ""),
+					})
+					return &updated, nil
+				}).AnyTimes()
+			client.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, rg, name string) error {
+				t.Errorf("unexpected deletion of public IP %s/%s", rg, name)
+				return nil
+			}).AnyTimes()
+
+			_, err := az.reconcilePublicIPs(t.Context(), testClusterName, &test.service, "", test.wantLb)
+			if test.expectedError {
+				assert.ErrorContains(t, err, "does not own")
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, test.expectedUpdates, updates)
+		})
+	}
+}
+
 func TestReconcilePublicIPsCommon(t *testing.T) {
 	deleteUnwantedPIPsAndCreateANewOneclientGet := func(client *mock_publicipaddressclient.MockInterface) {
 		client.EXPECT().Get(gomock.Any(), "rg", "testCluster-atest1", gomock.Any()).Return(&armnetwork.PublicIPAddress{ID: ptr.To("/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/testCluster-atest1")}, nil).Times(1)
@@ -9021,6 +9269,7 @@ func TestReconcilePublicIPsCommon(t *testing.T) {
 		expectedPIPs                []*armnetwork.PublicIPAddress // len(expectedPIPs) <= 2
 		expectedError               bool
 		expectedCreateOrUpdateCount int
+		expectedServiceTags         map[string]string
 		expectedDeleteCount         int
 		expectedDeleteCalls         map[string]int
 		expectedClientGet           *func(client *mock_publicipaddressclient.MockInterface)
@@ -9528,6 +9777,58 @@ func TestReconcilePublicIPsCommon(t *testing.T) {
 			expectedCreateOrUpdateCount: 2,
 		},
 		{
+			desc:   "shall continue updates but defer deletions when a shared PIP has an invalid resource ID",
+			wantLb: false,
+			existingPIPs: []*armnetwork.PublicIPAddress{
+				{
+					Name: ptr.To("pip1"),
+					ID:   nil,
+					Tags: map[string]*string{consts.ServiceTagKey: ptr.To("default/test1,default/test2")},
+				},
+				{
+					Name: ptr.To("pip2"),
+					ID:   ptr.To(rgprefix + "/providers/Microsoft.Network/publicIPAddresses/pip2"),
+					Tags: map[string]*string{consts.ServiceTagKey: ptr.To("default/test1,default/test2")},
+				},
+				{
+					Name: ptr.To("pip3"),
+					ID:   ptr.To(rgprefix + "/providers/Microsoft.Network/publicIPAddresses/pip3"),
+					Tags: map[string]*string{consts.ServiceTagKey: ptr.To("default/test1")},
+				},
+			},
+			expectedError:               true,
+			expectedCreateOrUpdateCount: 1,
+			expectedServiceTags: map[string]string{
+				"pip1": "default/test1,default/test2",
+				"pip2": "default/test2",
+			},
+			expectedDeleteCount: 0,
+			expectedDeleteCalls: map[string]int{"pip3": 0},
+		},
+		{
+			desc:   "shall continue deleting other PIPs when one PIP has an invalid resource ID",
+			wantLb: false,
+			existingPIPs: []*armnetwork.PublicIPAddress{
+				{
+					Name: ptr.To("pip1"),
+					ID:   ptr.To("invalid"),
+					Tags: map[string]*string{consts.ServiceTagKey: ptr.To("default/test1")},
+				},
+				{
+					Name: ptr.To("pip2"),
+					ID:   ptr.To(rgprefix + "/providers/Microsoft.Network/publicIPAddresses/pip2"),
+					Tags: map[string]*string{consts.ServiceTagKey: ptr.To("default/test1")},
+				},
+			},
+			expectedError:               true,
+			expectedCreateOrUpdateCount: 0,
+			expectedDeleteCount:         1,
+			expectedDeleteCalls: map[string]int{
+				"pip1": 0,
+				"pip2": 1,
+			},
+		},
+		{
 			desc:   "shall create the missing one",
 			wantLb: true,
 			existingPIPs: []*armnetwork.PublicIPAddress{
@@ -9829,6 +10130,9 @@ func TestReconcilePublicIPsCommon(t *testing.T) {
 				}
 			}
 			assert.Equal(t, test.expectedCreateOrUpdateCount, createOrUpdateCount)
+			for name, expected := range test.expectedServiceTags {
+				assert.Equal(t, expected, ptr.Deref(savedPips[name].Tags[consts.ServiceTagKey], ""), "service tag on PIP %q", name)
+			}
 			assert.Equal(t, test.expectedError, err != nil)
 
 			deletedCount := 0
@@ -10612,7 +10916,7 @@ func TestEnsurePublicIPExistsCommon(t *testing.T) {
 				return []*armnetwork.PublicIPAddress{basicPIP}, nil
 			}).AnyTimes()
 
-			pip, err := az.ensurePublicIPExists(context.TODO(), &service, test.pipName, test.inputDNSLabel, "", false, test.foundDNSLabelAnnotation, test.isIPv6)
+			pip, err := az.ensurePublicIPExists(context.TODO(), &service, test.pipName, test.inputDNSLabel, testClusterName, false, test.foundDNSLabelAnnotation, test.isIPv6)
 			assert.Equal(t, test.expectedError, err != nil, "unexpectedly encountered (or not) error: %v", err)
 			if test.assertPutPIPCalled {
 				assert.Greater(t, createOrUpdateCount, 0)

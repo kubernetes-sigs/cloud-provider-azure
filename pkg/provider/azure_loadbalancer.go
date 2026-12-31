@@ -1435,7 +1435,10 @@ func (az *Cloud) ensurePublicIPExists(ctx context.Context, service *v1.Service, 
 	if existsPip {
 		// ensure that the service tag is good for managed pips
 		owns, isUserAssignedPIP = serviceOwnsPublicIP(service, pip, clusterName)
-		if owns && !isUserAssignedPIP {
+		if !owns && !isUserAssignedPIP {
+			return nil, fmt.Errorf("service %q does not own managed public IP %q in resource group %q", serviceName, pipName, pipResourceGroup)
+		}
+		if !isUserAssignedPIP {
 			changed, err = bindServicesToPIP(pip, []string{serviceName}, false)
 			if err != nil {
 				return nil, err
@@ -3983,7 +3986,6 @@ func (az *Cloud) reconcilePublicIP(ctx context.Context, pips []*armnetwork.Publi
 	logger := klog.FromContext(ctx).WithName("reconcilePublicIP")
 	isInternal := requiresInternalLoadBalancer(service)
 	serviceName := getServiceName(service)
-	pipResourceGroup := az.getPublicIPAddressResourceGroup(service)
 
 	var (
 		lb               *armnetwork.LoadBalancer
@@ -4014,12 +4016,18 @@ func (az *Cloud) reconcilePublicIP(ctx context.Context, pips []*armnetwork.Publi
 		return nil, err
 	}
 
+	// PIPs can come from both the cluster resource group and the one specified by the Service.
 	var deleteFuncs, updateFuncs []func() error
 	for _, pip := range pipsToBeUpdated {
 		pipCopy := *pip
 		updateFuncs = append(updateFuncs, func() error {
+			pipID := strings.ToLower(ptr.Deref(pipCopy.ID, ""))
+			rg, err := getPIPRGFromID(pipID)
+			if err != nil {
+				return fmt.Errorf("update public IP %q: %w", *pipCopy.Name, err)
+			}
 			logger.V(2).Info("Starting az.CreateOrUpdatePIP", "service", serviceName, "pip", *pip.Name, "isIPv6", isIPv6, "action", "updating")
-			return az.CreateOrUpdatePIP(service, pipResourceGroup, &pipCopy)
+			return az.CreateOrUpdatePIP(service, rg, &pipCopy)
 		})
 	}
 	errs := utilerrors.AggregateGoroutines(updateFuncs...)
@@ -4101,8 +4109,14 @@ func (az *Cloud) getPublicIPUpdates(
 		// We can only let them go if (a) they are owned by this service and (b) they meet the criteria for deletion.
 		owns, isUserAssignedPIP := serviceOwnsPublicIP(service, pip, clusterName)
 		if owns {
+			// A secondary Service can select a PIP before ensurePublicIPExists adds it to the service tag.
+			// Skip updates and deletion here unless the service tag already includes this Service.
+			serviceTag := getServiceFromPIPServiceTags(pip.Tags)
+			if !isUserAssignedPIP && !isSVCNameInPIPTag(serviceTag, serviceName) {
+				continue
+			}
 			var (
-				serviceReferences     = parsePIPServiceTag(ptr.To(getServiceFromPIPServiceTags(pip.Tags)))
+				serviceReferences     = parsePIPServiceTag(&serviceTag)
 				dirtyPIP, toBeDeleted bool
 			)
 			if !wantLb && !isUserAssignedPIP {
@@ -4404,7 +4418,7 @@ func (az *Cloud) getServiceLoadBalancerMode(service *v1.Service) (bool, bool, st
 // serviceOwnsPublicIP checks if the service owns the pip and if the pip is user-created.
 // The pip is user-created if and only if there is no service tags.
 // The service owns the pip if:
-// 1. The serviceName is included in the service tags of a system-created pip.
+// 1. The serviceName is included in the service tags of a system-created pip, and the cluster name tag matches if set.
 // 2. The service LoadBalancerIP matches the IP address of a user-created pip.
 func serviceOwnsPublicIP(service *v1.Service, pip *armnetwork.PublicIPAddress, clusterName string) (bool, bool) {
 	logger := log.Background().WithName("serviceOwnsPublicIP")
@@ -4421,7 +4435,6 @@ func serviceOwnsPublicIP(service *v1.Service, pip *armnetwork.PublicIPAddress, c
 	}
 	if pip.Tags != nil {
 		serviceTag := getServiceFromPIPServiceTags(pip.Tags)
-		clusterTag := getClusterFromPIPClusterTags(pip.Tags)
 
 		// if there is no service tag on the pip, it is user-created pip
 		if serviceTag == "" {
@@ -4434,15 +4447,12 @@ func serviceOwnsPublicIP(service *v1.Service, pip *armnetwork.PublicIPAddress, c
 		}
 
 		// if there is service tag on the pip, it is system-created pip
+		// Check the cluster first so a service cannot select another cluster's PIP by name or IP address.
+		if !pipMatchesCluster(pip, clusterName) {
+			return false, false
+		}
 		if isSVCNameInPIPTag(serviceTag, serviceName) {
-			// Backward compatible for clusters upgraded from old releases.
-			// In such case, only "service" tag is set.
-			if clusterTag == "" {
-				return true, false
-			}
-
-			// If cluster name tag is set, then return true if it matches.
-			return strings.EqualFold(clusterTag, clusterName), false
+			return true, false
 		}
 
 		// if the service is not included in the tags of the system-created pip, check the ip address
@@ -4462,6 +4472,13 @@ func serviceOwnsPublicIP(service *v1.Service, pip *armnetwork.PublicIPAddress, c
 		return false, true
 	}
 	return isServiceSelectPIP(service, pip, isIPv6), true
+}
+
+func pipMatchesCluster(pip *armnetwork.PublicIPAddress, clusterName string) bool {
+	clusterTag := getClusterFromPIPClusterTags(pip.Tags)
+	// Accept an empty cluster tag for backward compatibility with older releases
+	// that set only the "service" tag. Otherwise, the cluster name must match.
+	return clusterTag == "" || strings.EqualFold(clusterTag, clusterName)
 }
 
 func isServiceLoadBalancerIPMatchesPIP(service *v1.Service, pip *armnetwork.PublicIPAddress, isIPV6 bool) bool {
