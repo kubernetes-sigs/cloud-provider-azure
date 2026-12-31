@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -228,7 +229,8 @@ def main() -> int:
     repo_root = ensure_repo_root()
     ensure_clean_worktree(repo_root)
 
-    site_file = repo_root / "content" / "en" / "blog" / "releases" / f"{args.tag}.md"
+    site_path = Path("content/en/blog/releases") / f"{args.tag}.md"
+    site_file = repo_root / site_path
     head_branch = f"doc/release-note-{args.tag}"
     title = f"Update release notes for {args.tag}"
     body = f"This PR updates the release notes for version {args.tag}."
@@ -257,54 +259,50 @@ def main() -> int:
         return 0
 
     original_ref: str | None = None
-    temp_path = Path(
-        tempfile.NamedTemporaryFile(
-            prefix=f"cloud-provider-azure-release-notes.{args.tag}.",
-            suffix=".md",
-            delete=False,
-        ).name
-    )
     try:
-        # Capture original branch so we can restore it in the finally block.
-        # This is guarded by dry_run because dry-run mode prints checkout
-        # commands without executing them, so no branch switch actually happens
-        # and no restore is needed.
-        if not args.dry_run:
-            _orig = run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=repo_root,
-                capture=True,
-            )
-            # --abbrev-ref returns literal "HEAD" when detached; fall back to SHA.
-            original_ref = (
-                _orig
-                if _orig != "HEAD"
-                else run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture=True)
-            )
+        with tempfile.TemporaryDirectory(prefix="cloud-provider-azure-release-notes.") as directory:
+            temp_root = Path(directory)
+            generated_file = temp_root / site_path
+            if not args.no_generate:
+                if not args.dry_run:
+                    generated_file.parent.mkdir(parents=True)
+                run(
+                    [
+                        bash,
+                        str(repo_root / "hack/generate-release-note.sh"),
+                        args.tag,
+                        str(temp_root / "release-notes.md"),
+                        "true",
+                    ],
+                    cwd=temp_root,
+                    env=release_note_env(github_env),
+                    dry_run=args.dry_run,
+                )
+                if not args.dry_run:
+                    validate_generated_site_file(generated_file)
 
-        run(["git", "fetch", base_remote, args.base_branch], cwd=repo_root, dry_run=args.dry_run)
-        run(
-            ["git", "checkout", "-B", head_branch, f"{base_remote}/{args.base_branch}"],
-            cwd=repo_root,
-            dry_run=args.dry_run,
-        )
-
-        if not args.no_generate:
-            # Reuse the same authenticated environment for release-note
-            # generation so the helper does not depend on ambient shell state.
+            run(["git", "fetch", base_remote, args.base_branch], cwd=repo_root, dry_run=args.dry_run)
+            if not args.dry_run:
+                original_ref = run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=repo_root,
+                    capture=True,
+                )
+                if original_ref == "HEAD":
+                    original_ref = run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture=True)
             run(
-                [bash, "./hack/generate-release-note.sh", args.tag, str(temp_path), "true"],
+                ["git", "checkout", "-B", head_branch, f"{base_remote}/{args.base_branch}"],
                 cwd=repo_root,
-                env=release_note_env(github_env),
                 dry_run=args.dry_run,
             )
+            if not args.no_generate and not args.dry_run:
+                site_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(generated_file, site_file)
 
         if args.dry_run:
             print("[OK] Dry run: skipping generated content validation.")
-        else:
+        elif args.no_generate:
             validate_generated_site_file(site_file)
-        # The generator comes from the docs branch after checkout, so enforce
-        # the URL here for both freshly generated and --no-generate notes.
         set_release_note_url(site_file, args.tag, dry_run=args.dry_run)
 
         run(["git", "add", str(site_file)], cwd=repo_root, dry_run=args.dry_run)
@@ -355,7 +353,6 @@ def main() -> int:
             dry_run=args.dry_run,
         )
     finally:
-        temp_path.unlink(missing_ok=True)
         if original_ref is not None:
             try:
                 run(["git", "checkout", original_ref], cwd=repo_root)
