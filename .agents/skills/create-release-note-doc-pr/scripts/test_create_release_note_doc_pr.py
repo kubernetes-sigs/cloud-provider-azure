@@ -47,7 +47,6 @@ Full Changelog: v0.5.0..v0.6.0
 url: this is body text, not front matter
 """
 URL_LINE = 'url: "/blog/v0.6.0/"\n'
-GENERATE_CMD = ["/test/bash", "./hack/generate-release-note.sh"]
 
 
 class ReleaseNoteURLTest(unittest.TestCase):
@@ -172,11 +171,13 @@ class ReleaseNoteURLTest(unittest.TestCase):
                 return ""
             if cmd[:2] == ["git", "rev-parse"]:
                 return "master"
-            if cmd[:2] == GENERATE_CMD:
+            if cmd[:2] == ["/test/bash", str(self.repo / "hack/generate-release-note.sh")]:
                 self.assertEqual(kwargs["env"]["GIT_CONFIG_KEY_0"], "core.filemode")
-                # Simulate the documentation branch's existing generator, which
-                # emits a date but no explicit URL.
-                self.write_note()
+                temp_root = kwargs["cwd"]
+                self.assertNotEqual(temp_root, self.repo)
+                self.assertFalse(self.site_file.exists())
+                self.assertEqual(cmd[-1], "true")
+                (temp_root / self.site_file.relative_to(self.repo)).write_text(NOTE, encoding="utf-8")
             if cmd[:2] == ["git", "add"]:
                 staged_content.append(self.site_file.read_text(encoding="utf-8"))
             return ""
@@ -211,20 +212,26 @@ class ReleaseNoteURLTest(unittest.TestCase):
 
         return commands, staged_content
 
-    def test_main_normalizes_generated_note_before_staging(self) -> None:
+    def test_main_generates_before_docs_checkout_and_normalizes_before_staging(self) -> None:
         commands, staged_content = self.run_main()
 
-        self.assertTrue(any(cmd[:2] == GENERATE_CMD for cmd in commands))
+        generation = next(i for i, cmd in enumerate(commands) if cmd[0] == "/test/bash")
+        checkout = next(
+            i for i, cmd in enumerate(commands) if cmd[:3] == ["git", "checkout", "-B"]
+        )
+        self.assertLess(generation, checkout)
         self.assertEqual(len(staged_content), 1)
-        self.assertIn(URL_LINE, staged_content[0])
-        self.assertIn("date: 2020-09-01\n", staged_content[0])
+        self.assertEqual(
+            staged_content[0],
+            NOTE.replace("---\nFull Changelog:", URL_LINE + "---\nFull Changelog:"),
+        )
 
     def test_main_normalizes_note_with_no_generate(self) -> None:
         self.write_note()
 
         commands, staged_content = self.run_main("--no-generate")
 
-        self.assertFalse(any("./hack/generate-release-note.sh" in cmd for cmd in commands))
+        self.assertFalse(any(cmd[0] == "/test/bash" for cmd in commands))
         self.assertEqual(len(staged_content), 1)
         self.assertIn(URL_LINE, staged_content[0])
 

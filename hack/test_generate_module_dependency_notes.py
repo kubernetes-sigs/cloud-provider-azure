@@ -38,7 +38,7 @@ _Nothing has changed._
 
 class GenerateModuleDependencyNotesTest(unittest.TestCase):
     def setUp(self):
-        for command in ("bash", "git", "go", "jq"):
+        for command in ("bash", "git", "go", "jq", "tar"):
             if not shutil.which(command):
                 self.skipTest(f"{command} is required")
 
@@ -50,10 +50,35 @@ class GenerateModuleDependencyNotesTest(unittest.TestCase):
         self.notes_file = self.repo / "notes.md"
         self.notes_file.write_text(NOTES)
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        proxy = self.repo / "proxy"
+        self.go_env = dict(
+            os.environ,
+            GOENV="off",
+            GOFLAGS="",
+            GOMODCACHE=str(self.repo / "modcache"),
+            GONOPROXY="none",
+            GOPROXY=proxy.as_uri(),
+            GOSUMDB="off",
+            GOTOOLCHAIN="local",
+            GOWORK="off",
+        )
+        versions = proxy / "example.com/fork/@v"
+        versions.mkdir(parents=True)
+        for version in ("v1.1.0", "v1.2.0"):
+            (versions / f"{version}.mod").write_text("module example.com/fork\n\ngo 1.21\n")
+            (versions / f"{version}.info").write_text(f'{{"Version":"{version}","Time":"2020-01-01T00:00:00Z"}}\n')
 
-    def commit_module(self, go_mod, message):
+    def commit_module(self, go_mod, message, *, resolve=False):
         (self.module_dir / "go.mod").write_text(go_mod)
-        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        if resolve:
+            subprocess.run(
+                ["go", "list", "-mod=mod", "-m", "all"],
+                cwd=self.module_dir,
+                env=self.go_env,
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+        subprocess.run(["git", "-C", str(self.repo), "add", "health-probe-proxy"], check=True)
         subprocess.run(
             [
                 "git",
@@ -71,7 +96,7 @@ class GenerateModuleDependencyNotesTest(unittest.TestCase):
         )
 
     def run_helper(self, from_rev, to_rev):
-        env = dict(os.environ, GO_MOD_SOURCE_DIR=str(self.repo))
+        env = dict(self.go_env, GO_MOD_SOURCE_DIR=str(self.repo))
         return subprocess.run(
             [
                 "bash",
@@ -88,7 +113,7 @@ class GenerateModuleDependencyNotesTest(unittest.TestCase):
 
     def test_missing_revision_fails_instead_of_reporting_removals(self):
         self.commit_module(
-            "module example.com/fixture\n\ngo 1.24\n\nrequire example.com/dep v1.0.0\n",
+            "module example.com/fixture\n\ngo 1.21\n\nrequire example.com/dep v1.0.0\n",
             "valid revision",
         )
 
@@ -101,24 +126,25 @@ class GenerateModuleDependencyNotesTest(unittest.TestCase):
     def test_version_qualified_replace_versions_are_compared(self):
         before = """module example.com/fixture
 
-go 1.24
+go 1.21
 
 require example.com/dep v1.0.0
 
 replace example.com/dep v1.0.0 => example.com/fork v1.1.0
-replace example.com/dep => example.com/fork v9.9.9
+replace example.com/dep => example.com/fork v1.9.9
 """
-        self.commit_module(before, "before replacement bump")
+        self.commit_module(before, "before replacement bump", resolve=True)
         self.commit_module(
             before.replace("fork v1.1.0", "fork v1.2.0"),
             "after replacement bump",
+            resolve=True,
         )
 
         result = self.run_helper("HEAD^", "HEAD")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("- example.com/dep: v1.1.0 → v1.2.0", result.stdout)
-        self.assertNotIn("v9.9.9", result.stdout)
+        self.assertNotIn("v1.9.9", result.stdout)
 
 
 if __name__ == "__main__":
