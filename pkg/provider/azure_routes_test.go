@@ -204,6 +204,67 @@ func TestDeleteRouteDualStack(t *testing.T) {
 
 }
 
+func TestDeleteRouteKeepsRoutesOfOtherNodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                 string
+		ipv6DualStackEnabled bool
+		existingRoutes       []string
+		expectedRoutes       []string
+	}{
+		{
+			name:           "single stack",
+			existingRoutes: []string{"node-1", "node-1____102441024", "node-2", "node-10", "node-1-custom"},
+			expectedRoutes: []string{"node-2", "node-10", "node-1-custom"},
+		},
+		{
+			name:                 "dual stack",
+			ipv6DualStackEnabled: true,
+			existingRoutes:       []string{"node-1____102441024", "node-1____fd00164", "node-2____102442024", "node-10____1024410024", "node-10____fd001064"},
+			expectedRoutes:       []string{"node-2____102442024", "node-10____1024410024", "node-10____fd001064"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			mockRTRepo := routetable.NewMockRepository(ctrl)
+			cloud := &Cloud{
+				routeTableRepo:       mockRTRepo,
+				Config:               config.Config{RouteTableName: "rt"},
+				unmanagedNodes:       utilsets.NewString(),
+				nodeInformerSynced:   func() bool { return true },
+				ipv6DualStackEnabled: test.ipv6DualStackEnabled,
+			}
+			cloud.routeUpdater = newDelayedRouteUpdater(cloud, 10*time.Millisecond)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go cloud.routeUpdater.run(ctx)
+
+			routeTable := &armnetwork.RouteTable{Properties: &armnetwork.RouteTablePropertiesFormat{}}
+			for _, name := range test.existingRoutes {
+				routeTable.Properties.Routes = append(routeTable.Properties.Routes, &armnetwork.Route{Name: ptr.To(name)})
+			}
+			mockRTRepo.EXPECT().Get(gomock.Any(), "rt", gomock.Any()).Return(routeTable, nil).MinTimes(1)
+			mockRTRepo.EXPECT().CreateOrUpdate(gomock.Any(), gomock.Any()).Return(nil, nil).MinTimes(1)
+
+			err := cloud.DeleteRoute(ctx, "cluster", &cloudprovider.Route{
+				TargetNode:      "node-1",
+				DestinationCIDR: "10.244.1.0/24",
+			})
+			assert.NoError(t, err)
+
+			var remaining []string
+			for _, route := range routeTable.Properties.Routes {
+				remaining = append(remaining, ptr.Deref(route.Name, ""))
+			}
+			assert.Equal(t, test.expectedRoutes, remaining)
+		})
+	}
+}
+
 func TestCreateRoute(t *testing.T) {
 	t.Parallel()
 
