@@ -154,6 +154,94 @@ func TestReconcileInboundService(t *testing.T) {
 		assert.Empty(t, dt.NRPResources.Locations)
 	})
 
+	t.Run("a rejected prefix change cannot replace the serving source policy", func(t *testing.T) {
+		service := nsgKubeService("svc-lb", "20.0.0.0/8")
+		dt, _, _ := newNSGTestTracker(t, service)
+		op := dt.pendingServiceOps["svc-lb"]
+		accepted := op.Config.InboundConfig
+		service.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+		service.Annotations[consts.ServiceAnnotationPIPPrefixIDDualStack[false]] = "/subscriptions/network-sub/resourceGroups/network-rg/providers/Microsoft.Network/publicIPPrefixes/other"
+		var rejection *InboundConfigValidationError
+		if assert.ErrorAs(t, dt.ReconcileInboundService(service), &rejection) {
+			assert.Equal(t, "ServiceGatewayConfigurationRejected", rejection.Reason)
+		}
+		assert.Same(t, accepted, op.Config.InboundConfig)
+		assert.Empty(t, dt.dirtyNICPolicies)
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+		delete(service.Annotations, consts.ServiceAnnotationPIPPrefixIDDualStack[false])
+		assert.NoError(t, dt.ReconcileInboundService(service))
+		assert.Equal(t, "40.0.0.0/8", op.Config.InboundConfig.AllowedIPRanges[0].String())
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+	})
+
+	t.Run("a rejected Public IP move leaves the whole accepted request intact", func(t *testing.T) {
+		service := nsgKubeService("svc-lb", "20.0.0.0/8")
+		service.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "mine"
+		service.Annotations[consts.ServiceAnnotationLoadBalancerResourceGroup] = "other"
+		dt, _, _ := newNSGTestTracker(t, service)
+		op := dt.pendingServiceOps["svc-lb"]
+		op.publicIP = &publicIPBinding{id: publicIPAddressID("network-sub", "other", "Mine"), address: "203.0.113.1"}
+		addNSGTestBackend(dt, "svc-lb", "10.0.0.1", "10.1.0.1", "")
+		dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+		op.NSGPrepared = true
+		accepted := op.Config.InboundConfig
+		for _, change := range []string{"name", "address", "group", "remove", "metadata"} {
+			candidate := service.DeepCopy()
+			candidate.Spec.Ports[0].Port = 81
+			candidate.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+			switch change {
+			case "name":
+				candidate.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "theirs"
+			case "address", "group":
+				delete(candidate.Annotations, consts.ServiceAnnotationPIPNameDualStack[false])
+				candidate.Spec.LoadBalancerIP = "203.0.113.2"
+				if change == "group" {
+					candidate.Spec.LoadBalancerIP = op.publicIP.address
+					candidate.Annotations[consts.ServiceAnnotationLoadBalancerResourceGroup] = "network-rg"
+				}
+			case "remove":
+				delete(candidate.Annotations, consts.ServiceAnnotationPIPNameDualStack[false])
+				delete(candidate.Annotations, consts.ServiceAnnotationLoadBalancerResourceGroup)
+			case "metadata":
+				candidate.Annotations[consts.ServiceAnnotationDNSLabelName] = ""
+			}
+			var rejection *InboundConfigValidationError
+			if assert.ErrorAs(t, dt.ReconcileInboundService(candidate), &rejection, change) {
+				assert.Equal(t, "ServiceGatewayConfigurationRejected", rejection.Reason, change)
+			}
+			assert.Same(t, accepted, op.Config.InboundConfig)
+			assert.True(t, op.NSGPrepared)
+			assert.Empty(t, dt.dirtyNICPolicies)
+			assert.Empty(t, dt.serviceUpdaterTrigger)
+		}
+		service.Annotations[consts.ServiceAnnotationLoadBalancerResourceGroup] = "OTHER"
+		service.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+		assert.NoError(t, dt.ReconcileInboundService(service))
+		assert.Equal(t, "40.0.0.0/8", op.Config.InboundConfig.AllowedIPRanges[0].String())
+		assert.False(t, op.NSGPrepared)
+		assert.True(t, dt.dirtyNICPolicies.Has("10.0.0.1"))
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+		delete(service.Annotations, consts.ServiceAnnotationPIPNameDualStack[false])
+		service.Spec.LoadBalancerIP = "203.0.113.1"
+		assert.NoError(t, dt.ReconcileInboundService(service))
+		assert.Empty(t, dt.serviceUpdaterTrigger, "expressing the same binding by address is not an LB change")
+		service.Spec.Ports[0].Port = 81
+		assert.NoError(t, dt.ReconcileInboundService(service))
+		assert.NotEmpty(t, dt.serviceUpdaterTrigger)
+	})
+
+	t.Run("a conflicting selector waits for an in-flight allocation", func(t *testing.T) {
+		svc := nsgKubeService("svc-lb", "20.0.0.0/8")
+		dt, _, _ := newNSGTestTracker(t, svc)
+		dt.NRPResources.LoadBalancers.Delete("svc-lb")
+		op := dt.pendingServiceOps["svc-lb"]
+		op.State, op.InFlightConfig, op.LastAppliedConfig = StateCreationInProgress, op.LastAppliedConfig, nil
+		svc.Annotations[consts.ServiceAnnotationPIPNameDualStack[false]] = "different"
+		svc.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
+		assert.ErrorContains(t, dt.ReconcileInboundService(svc), "in-flight")
+		assert.Same(t, op.InFlightConfig.InboundConfig, op.Config.InboundConfig)
+	})
+
 	t.Run("adds a new service with provider identity", func(t *testing.T) {
 		dt := newTestDiffTracker()
 		service := newService("SERVICE-UID", 80)
@@ -300,6 +388,25 @@ func TestDeleteInboundService(t *testing.T) {
 
 		assert.NoError(t, err)
 		assert.False(t, dt.IsServiceTracked("service-uid-lb"))
+	})
+
+	t.Run("a finalizer alone cannot start cleanup for an untracked UID", func(t *testing.T) {
+		dt := newTestDiffTracker()
+		svc := newService("service-uid")
+		svc.Finalizers = []string{ServiceGatewayServiceCleanupFinalizer}
+		assert.NoError(t, dt.DeleteInboundService(svc))
+		assert.Empty(t, dt.pendingServiceOps)
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+	})
+
+	t.Run("the Kubernetes finalizer alone only releases the reservation", func(t *testing.T) {
+		dt := newTestDiffTracker()
+		svc := newService("service-uid")
+		svc.Finalizers = []string{"service.kubernetes.io/load-balancer-cleanup"}
+		dt.K8sResources.Services.Insert(ServiceName(svc))
+		assert.NoError(t, dt.DeleteInboundService(svc))
+		assert.False(t, dt.IsServiceTracked(ServiceName(svc)))
+		assert.Empty(t, dt.serviceUpdaterTrigger)
 	})
 
 	t.Run("rejects a missing service identity", func(t *testing.T) {
@@ -1131,6 +1238,44 @@ func TestEngineOnServiceCreationComplete_UpdateFailureKeepsState(t *testing.T) {
 	assert.Nil(t, opState.InFlightConfig, "InFlightConfig cleared on failure")
 }
 
+func TestEngineOnServiceCreationComplete_RetainsOnlyDispatchedLBChanges(t *testing.T) {
+	const name = "svc-lb"
+	applied := NewInboundServiceConfig(name, makeInboundConfig(80))
+	metadata := NewInboundServiceConfig(name, makeInboundConfig(80))
+	label := "new"
+	metadata.InboundConfig.DNSLabel = &label
+	ports := NewInboundServiceConfig(name, makeInboundConfig(80))
+	ports.InboundConfig.FrontendPorts[0].Port = 81
+
+	for _, tc := range []struct {
+		name       string
+		dispatched ServiceConfig
+		desired    ServiceConfig
+		retain     bool
+	}{
+		{"port edit during IP update", metadata, ports, false},
+		{"revert during LB update", ports, applied, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt := newTestDiffTracker()
+			op := &ServiceOperationState{
+				ServiceName: name, State: StateUpdateInProgress, Config: tc.desired,
+				InFlightConfig: &tc.dispatched, LastAppliedConfig: &applied,
+			}
+			dt.pendingServiceOps[name] = op
+			dt.OnServiceCreationComplete(name, false, context.DeadlineExceeded)
+
+			if tc.retain {
+				assert.Equal(t, applied.InboundConfig.BackendPorts, op.RetainedBackendPorts)
+			} else {
+				assert.Empty(t, op.RetainedBackendPorts)
+			}
+			assert.Same(t, tc.desired.InboundConfig, op.Config.InboundConfig)
+			assert.Same(t, &applied, op.LastAppliedConfig)
+		})
+	}
+}
+
 // TestEngineOnServiceCreationComplete_UpdateSuccessPersistsConfig verifies that on
 // update success, LastAppliedConfig is set to the in-flight snapshot and state returns
 // to StateCreated.
@@ -1312,6 +1457,56 @@ func TestEngineOnServiceCreationComplete_TerminalErrorParksAndRecovers(t *testin
 	assert.NoError(t, dt.UpdateService(goodConfig))
 	assert.False(t, dt.pendingServiceOps[serviceName].CreationFailedTerminal, "spec fix should clear the park")
 	assert.Len(t, dt.serviceUpdaterTrigger, 1, "spec fix should trigger a fresh creation attempt")
+}
+
+// TestEngineOnServiceCreationComplete_TerminalParkPromotesEndpointsOfALiveLoadBalancer pins that a create
+// parked after its load balancer was attached replays the buffered endpoints: the load balancer serves them
+// while parked, and a later successful create must not replay a stale buffer over live changes.
+func TestEngineOnServiceCreationComplete_TerminalParkPromotesEndpointsOfALiveLoadBalancer(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		live, drift  bool
+		completeWith error
+	}{
+		{name: "parked with a live load balancer", live: true, completeWith: newTerminalError(errors.New("unsupported protocol"))},
+		{name: "parked without a load balancer", completeWith: newTerminalError(errors.New("unsupported protocol"))},
+		{name: "re-dispatched after the spec changed", live: true, drift: true, completeWith: newTerminalError(errors.New("unsupported protocol"))},
+		{name: "retried after a transient failure", live: true, completeWith: errors.New("throttled")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt := newTestDiffTracker()
+			uid := inboundServiceName("svc-parked-live")
+			cfg := NewInboundServiceConfig(uid, makeInboundConfig(80))
+			inflight := cfg
+			if tc.drift {
+				inflight = NewInboundServiceConfig(uid, makeInboundConfig(81))
+			}
+			dt.pendingServiceOps[uid] = &ServiceOperationState{ServiceName: uid, Config: cfg, InFlightConfig: &inflight, State: StateCreationInProgress}
+			dt.UpdateEndpoints(uid, nil, map[string]string{"10.244.0.7": "10.0.0.1"})
+			if tc.live {
+				dt.UpdateNRPLoadBalancers(SyncServicesReturnType{Additions: newIgnoreCaseSetFromSlice([]string{uid})})
+			}
+			for len(dt.locationsUpdaterTrigger) > 0 {
+				<-dt.locationsUpdaterTrigger
+			}
+
+			dt.OnServiceCreationComplete(uid, false, tc.completeWith)
+
+			_, registered := dt.K8sResources.Nodes["10.0.0.1"].Pods["10.244.0.7"]
+			assert.Equal(t, tc.live, registered, "only a live load balancer gets its buffered endpoints")
+			assert.Equal(t, !tc.live, len(dt.pendingEndpoints[uid]) > 0, "a buffer is kept only while nothing serves it")
+			if tc.live {
+				assert.Len(t, dt.locationsUpdaterTrigger, 1, "the promoted endpoints are published")
+				// A removal while the Service waits for its next attempt applies directly, and the next
+				// successful create must not bring the pod back.
+				dt.UpdateEndpoints(uid, map[string]string{"10.244.0.7": "10.0.0.1"}, nil)
+				dt.pendingServiceOps[uid].State = StateCreationInProgress
+				dt.OnServiceCreationComplete(uid, true, nil)
+				_, resurrected := dt.K8sResources.Nodes["10.0.0.1"].Pods["10.244.0.7"]
+				assert.False(t, resurrected, "a stale buffer must not be replayed over a live removal")
+			}
+		})
+	}
 }
 
 // TestEngineOnServiceCreationComplete_TransientErrorRetries verifies a transient failure

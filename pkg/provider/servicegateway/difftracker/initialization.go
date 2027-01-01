@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,9 +157,7 @@ func InitializeFromCluster(
 		return nil, fmt.Errorf("failed to build K8s state: %w", err)
 	}
 
-	// Build NRP state from Azure (includes pipNameToIP for External IP recovery)
-	// We keep currentLoadBalancersInNRP and currentNATGatewaysInNRP to identify and clean up orphaned Azure resources
-	nrp, azureLoadBalancers, currentNATGatewaysInNRP, azurePIPs, pipNameToIP, err := buildNRPState(ctx, config, networkClientFactory)
+	nrp, azureLoadBalancers, currentNATGatewaysInNRP, azurePIPs, err := buildNRPState(ctx, config, networkClientFactory)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build NRP state: %w", err)
 	}
@@ -167,10 +166,7 @@ func InitializeFromCluster(
 		currentLoadBalancersInNRP.Insert(name)
 	}
 
-	// Existence set of every Azure PIP name, independent of whether its address has been allocated
-	// yet. pipNameToIP only contains PIPs with an allocated IPAddress, so it must NOT be used to
-	// decide whether a PIP resource exists: a crash right after PIP creation (address still nil)
-	// would otherwise make finalizer/orphan recovery treat the PIP as absent and leak it.
+	// Finalizers also cover PIPs without an allocated address or an attached frontend.
 	pipNamesInAzure := pipNamesInAzureFromList(azurePIPs)
 
 	// Initialize DiffTracker with computed state
@@ -181,6 +177,8 @@ func InitializeFromCluster(
 	diffTracker.initializeEndpointSlicesCache(endpointSliceList)
 	diffTracker.startupNodeIPs = nodeNameToIPs
 	diffTracker.seedClusterAddressFamilies(nodeNameToIPs)
+	bindings := diffTracker.startupInboundPublicIPs(ctx, serviceNameToService, azureLoadBalancers, azurePIPs)
+	diffTracker.startupPublicIPs = bindings
 	nicPolicies, err := diffTracker.discoverNICPolicies(ctx, nodes, serviceNameToService)
 	if err != nil {
 		return nil, err
@@ -227,7 +225,8 @@ func InitializeFromCluster(
 
 	// Reconcile services (create/delete LBs and NAT Gateways in Azure)
 	diffTracker.reconcileServices(syncOperations, serviceNameToService)
-	diffTracker.prepareNICPolicyInitialization(serviceNameToService, azureLoadBalancers, pipNameToIP, nicPolicies)
+	diffTracker.prepareNICPolicyInitialization(serviceNameToService, azureLoadBalancers, nicPolicies)
+	diffTracker.startupPublicIPs = nil
 	if deferredServiceTrigger {
 		diffTracker.triggerServiceUpdater()
 	}
@@ -244,13 +243,7 @@ func InitializeFromCluster(
 	// - For new services: OnServiceCreationComplete will trigger after creation
 	// - For recovered stuck finalizers: pendingPodDeletions need processing
 	hasDeletions := syncOperations.LoadBalancerUpdates.Removals.Len() > 0 || syncOperations.NATGatewayUpdates.Removals.Len() > 0
-	// hasOnlyExistingServices is true when we have NO new services to create.
-	// This covers two cases:
-	//   1. All services already exist in NRP (need location sync for potential updates)
-	//   2. NO services exist at all (no-op, but harmless to trigger)
-	// The key insight: when Additions > 0, OnServiceCreationComplete will trigger the sync,
-	// so we don't need an explicit trigger here. When Additions == 0, no such callback exists.
-	// An addition declined by admission is never dispatched, so no callback follows.
+	// A declined addition is never dispatched; checkInitializationComplete handles it without a callback.
 	hasOnlyExistingServices := syncOperations.LoadBalancerUpdates.Additions.Len() == 0 && syncOperations.NATGatewayUpdates.Additions.Len() == 0
 
 	// Check if we have pending items from recoverStuckFinalizers, and whether NRP already tracks a
@@ -310,15 +303,17 @@ func InitializeFromCluster(
 
 	// Recover External IPs for services that were mid-provisioning when CCM crashed.
 	// This handles the case where Azure resources (PIP, LB) were created but CCM crashed
-	// before updateServiceLoadBalancerStatus could patch the K8s Service with the IP.
-	recoverServiceExternalIPs(ctx, diffTracker, serviceNameToService, pipNameToIP)
+	// before updateServiceLoadBalancerStatus could publish the IP on the K8s Service.
+	recoverServiceExternalIPs(ctx, diffTracker, serviceNameToService, bindings)
 
 	// Cleanup any remaining orphaned PIPs (PIPs without an associated LB/NAT).
 	// This catches PIPs where the LB deletion succeeded but PIP deletion failed. Reuse the PIP list
 	// already fetched by buildNRPState rather than re-listing: a transient failure on a second List
 	// is swallowed (cleanupOrphanedPIPs is non-fatal) and would leak orphan PIPs that were already
 	// visible in the fetched list.
-	cleanupOrphanedPIPs(ctx, diffTracker, azurePIPs)
+	if len(azurePIPs) != 0 {
+		cleanupOrphanedPIPs(ctx, diffTracker, azurePIPs)
+	}
 
 	// Mark initialization complete
 	diffTracker.InitialSyncDone = true
@@ -1025,14 +1020,11 @@ func processK8sEgresses(
 }
 
 // buildNRPState fetches and constructs the complete NRP state (services, locations, LBs, NATs)
-// Also returns:
-// - azurePIPs: raw PIP slice for orphan cleanup
-// - pipNameToIP: map for External IP recovery
 func buildNRPState(
 	ctx context.Context,
 	config Config,
 	networkClientFactory azclient.ClientFactory,
-) (NRPState, map[string]*armnetwork.LoadBalancer, *utilsets.IgnoreCaseSet, []*armnetwork.PublicIPAddress, map[string]string, error) {
+) (NRPState, map[string]*armnetwork.LoadBalancer, *utilsets.IgnoreCaseSet, []*armnetwork.PublicIPAddress, error) {
 	nrp := NRPState{
 		LoadBalancers: utilsets.NewString(),
 		NATGateways:   utilsets.NewString(),
@@ -1041,38 +1033,33 @@ func buildNRPState(
 
 	// Fetch ServiceGateway services
 	if err := fetchServiceGatewayServices(ctx, config, networkClientFactory, &nrp); err != nil {
-		return NRPState{}, nil, nil, nil, nil, err
+		return NRPState{}, nil, nil, nil, err
 	}
 
 	// Fetch ServiceGateway locations
 	if err := fetchServiceGatewayLocations(ctx, config, networkClientFactory, &nrp); err != nil {
-		return NRPState{}, nil, nil, nil, nil, err
+		return NRPState{}, nil, nil, nil, err
 	}
 
 	// Fetch Azure LoadBalancers
 	currentLBs, err := fetchAzureLoadBalancers(ctx, config, networkClientFactory)
 	if err != nil {
-		return NRPState{}, nil, nil, nil, nil, err
+		return NRPState{}, nil, nil, nil, err
 	}
 
 	// Fetch Azure NAT Gateways
 	currentNATs, err := fetchAzureNATGateways(ctx, config, networkClientFactory, &nrp)
 	if err != nil {
-		return NRPState{}, nil, nil, nil, nil, err
+		return NRPState{}, nil, nil, nil, err
 	}
 
-	// Fetch Azure Public IPs - both for External IP recovery (map) and orphan cleanup (raw slice).
-	// This is fatal like the LB/NAT fetches above: the PIP enumeration is required to backfill a
-	// crashed-mid-provisioning Service's ingress IP (recoverServiceExternalIPs is the only recovery
-	// path, and it runs once at init) and to clean up orphaned PIPs. Silently continuing with an
-	// empty list would permanently drop those recoveries until the next restart, so fail init and
-	// let it be retried instead.
-	azurePIPs, pipNameToIP, err := fetchAzurePublicIPs(ctx, config, networkClientFactory)
+	// The inventory is required for both recovery and orphan cleanup.
+	azurePIPs, err := networkClientFactory.GetPublicIPAddressClient().List(ctx, config.ResourceGroup)
 	if err != nil {
-		return NRPState{}, nil, nil, nil, nil, fmt.Errorf("failed to fetch Azure public IPs: %w", err)
+		return NRPState{}, nil, nil, nil, fmt.Errorf("failed to fetch Azure public IPs: %w", err)
 	}
 
-	return nrp, currentLBs, currentNATs, azurePIPs, pipNameToIP, nil
+	return nrp, currentLBs, currentNATs, azurePIPs, nil
 }
 
 // fetchServiceGatewayServices fetches services from ServiceGateway API
@@ -1237,42 +1224,103 @@ func fetchAzureNATGateways(
 	return currentNATs, nil
 }
 
-// fetchAzurePublicIPs fetches all Public IPs from Azure and returns:
-// 1. A map of name -> IP address (for External IP recovery)
-// 2. The raw slice of PIPs (for orphaned PIP cleanup)
-// This is used during initialization to recover External IPs for services that were mid-provisioning
-// when CCM crashed. By fetching all PIPs once, we avoid duplicate List calls.
-func fetchAzurePublicIPs(
-	ctx context.Context,
-	config Config,
-	networkClientFactory azclient.ClientFactory,
-) ([]*armnetwork.PublicIPAddress, map[string]string, error) {
-	logger := log.FromContextOrBackground(ctx)
-	pipClient := networkClientFactory.GetPublicIPAddressClient()
-	pips, err := pipClient.List(ctx, config.ResourceGroup)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to list public IPs: %w", err)
-	}
-
-	pipNameToIP := make(map[string]string)
+// A nil entry distinguishes an unverified existing frontend from a new Service.
+func (dt *DiffTracker) startupInboundPublicIPs(ctx context.Context, services map[string]*v1.Service, lbs map[string]*armnetwork.LoadBalancer, pips []*armnetwork.PublicIPAddress) map[string]*publicIPBinding {
+	byID := make(map[string]*armnetwork.PublicIPAddress, len(pips))
 	for _, pip := range pips {
-		if pip.Name != nil && pip.Properties != nil && pip.Properties.IPAddress != nil {
-			pipNameToIP[strings.ToLower(*pip.Name)] = *pip.Properties.IPAddress
+		if pip != nil && pip.ID != nil && strings.EqualFold(*pip.ID, managedPublicIPID(derefString(pip.Name), dt.config)) {
+			byID[strings.ToLower(*pip.ID)] = pip
 		}
 	}
-	logger.V(2).Info("Fetched Azure Public IPs", "publicIPs", len(pips), "allocatedAddresses", len(pipNameToIP))
-	return pips, pipNameToIP, nil
+
+	bindings := make(map[string]*publicIPBinding)
+	frontends := make(map[string]*inboundFrontend)
+	external := make(map[string]*arm.ResourceID)
+	var missingDefaults []string
+	for name, svc := range services {
+		lb := lbs[name]
+		if lb == nil && !dt.NRPResources.LoadBalancers.Has(name) {
+			id := managedPublicIPID(PublicIPName(name), dt.config)
+			selecting := selectedPublicIPName(svc) != "" || selectedLoadBalancerIP(svc) != ""
+			if pip := byID[strings.ToLower(id)]; pip != nil {
+				binding, err := detachedPublicIPBinding(name, svc.Namespace+"/"+svc.Name, pip, dt.config, selecting)
+				if binding != nil || err != nil {
+					bindings[name] = binding
+				}
+			} else if selecting && hasServiceGatewayFinalizer(svc) {
+				// A previous create may have written the default before it appeared in the list.
+				bindings[name] = nil
+				missingDefaults = append(missingDefaults, name)
+			}
+			continue
+		}
+		bindings[name] = nil
+		frontend, err := observeInboundFrontend(name, lb, dt.config, nil)
+		if err != nil {
+			dt.logger.V(4).Info("Could not verify inbound frontend", "service", name, "err", err)
+			continue
+		}
+		frontends[name] = frontend
+		if id := frontend.ip; !isClusterResourceGroup(id, dt.config) {
+			external[strings.ToLower(id.String())] = id
+		}
+	}
+	if len(external) != 0 || len(missingDefaults) != 0 {
+		ctx, cancel := context.WithTimeout(ctx, getNRPOperationTimeout())
+		defer cancel()
+		pool := NewWorkerPool(ctx, workerPoolSize)
+		var mu sync.Mutex
+		for _, name := range missingDefaults {
+			pool.Submit(func() error {
+				svc := services[name]
+				binding, err := dt.readDetachedDefault(ctx, name, svc.Namespace+"/"+svc.Name, true)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				if binding == nil {
+					delete(bindings, name)
+				} else {
+					bindings[name] = binding
+				}
+				mu.Unlock()
+				return nil
+			})
+		}
+		for key, id := range external {
+			pool.Submit(func() error {
+				pip, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, id.ResourceGroupName, id.Name, nil)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				byID[key] = pip
+				mu.Unlock()
+				return nil
+			})
+		}
+		if err := pool.Wait(); err != nil {
+			dt.logger.V(4).Info("Could not verify a Public IP; reconciliation will retry", "err", err)
+		}
+	}
+	for name, frontend := range frontends {
+		svc := services[name]
+		pip := byID[strings.ToLower(frontend.ip.String())]
+		binding, err := frontend.allocation(name, svc.Namespace+"/"+svc.Name, svc, pip, dt.config)
+		if err != nil {
+			dt.logger.V(4).Info("Could not verify serving Public IP", "service", name, "err", err)
+			continue
+		}
+		bindings[name] = binding
+	}
+	return bindings
 }
 
-// pipNamesInAzureFromList collects every Public IP name from an Azure PIP enumeration, independent of
-// whether its address has been allocated. It is the resource-existence oracle for finalizer/orphan
-// recovery: unlike pipNameToIP (built only from PIPs with a non-nil IPAddress), it also counts a PIP
-// that was created but whose static address has not been allocated yet (a crash-window state), so
-// recovery neither strips a Service finalizer nor skips an orphan PIP that actually exists.
+// Include addresses that are still being allocated in the finalizer and cleanup inventory.
 func pipNamesInAzureFromList(pips []*armnetwork.PublicIPAddress) *utilsets.IgnoreCaseSet {
 	names := utilsets.NewString()
 	for _, pip := range pips {
-		if pip.Name != nil {
+		if pip != nil && pip.Name != nil {
 			names.Insert(*pip.Name)
 		}
 	}
@@ -1363,21 +1411,8 @@ func cleanupOnError(diffTracker *DiffTracker) {
 	}
 }
 
-// recoverServiceExternalIPs recovers External IPs for services that were mid-provisioning when CCM crashed.
-// This handles the case where Azure resources (PIP, LB) were created successfully but CCM crashed
-// before updateServiceLoadBalancerStatus could patch the K8s Service with the External IP.
-//
-// The scenario:
-//  1. User creates LoadBalancer service
-//  2. ServiceUpdater creates PIP and LB in Azure
-//  3. CCM crashes BEFORE updateServiceLoadBalancerStatus patches the K8s Service
-//  4. On restart, AddService sees the service exists in NRP and returns early
-//  5. EnsureLoadBalancer echoes the Service's status, which is still empty
-//  6. patchStatus skips patching (both previous and new status are empty)
-//  7. Service never gets its External IP
-//
-// This function fixes step 4-7 by looking up IPs from the pre-fetched PIP map.
-func recoverServiceExternalIPs(ctx context.Context, diffTracker *DiffTracker, serviceNameToService map[string]*v1.Service, pipNameToIP map[string]string) {
+// Recover missing ingress only from the frontend observed during initialization.
+func recoverServiceExternalIPs(ctx context.Context, diffTracker *DiffTracker, serviceNameToService map[string]*v1.Service, bindings map[string]*publicIPBinding) {
 	logger := log.FromContextOrBackground(ctx)
 
 	recoveredCount := 0
@@ -1407,24 +1442,17 @@ func recoverServiceExternalIPs(ctx context.Context, diffTracker *DiffTracker, se
 
 		checkedCount++
 
-		// Check if service already has an External IP
-		if len(svc.Status.LoadBalancer.Ingress) > 0 && svc.Status.LoadBalancer.Ingress[0].IP != "" {
-			logger.V(5).Info("Skipped service with existing External IP", "namespace", svc.Namespace, "service", svc.Name, "ip", svc.Status.LoadBalancer.Ingress[0].IP)
+		binding := bindings[serviceName]
+		if binding == nil || binding.address == "" || svc.DeletionTimestamp != nil || svc.Spec.LoadBalancerClass != nil {
 			continue
 		}
-
-		// Service exists in NRP but has no External IP in K8s - need to recover
-		logger.V(2).Info("Found service missing External IP", "namespace", svc.Namespace, "service", svc.Name, "uid", serviceName)
-
-		// Look up IP from pre-fetched PIP map (no API call needed)
-		pipName := PublicIPName(serviceName)
-		ipAddress, exists := pipNameToIP[strings.ToLower(pipName)]
-		if !exists || ipAddress == "" {
-			logger.V(4).Info("Could not recover service External IP", "publicIP", pipName, "serviceUID", serviceName)
+		ipAddress := binding.address
+		if len(svc.Spec.IPFamilies) != 0 && isIPv6Service(svc) != strings.Contains(ipAddress, ":") {
 			continue
 		}
-
-		logger.V(5).Info("Found service External IP", "ip", ipAddress, "serviceUID", serviceName)
+		if slices.ContainsFunc(svc.Status.LoadBalancer.Ingress, func(i v1.LoadBalancerIngress) bool { return canonicalIP(i.IP) == ipAddress }) {
+			continue
+		}
 
 		// Update K8s Service status with the External IP. This is the only pass that recovers it, so
 		// a transient apiserver error is retried here rather than swallowed: nothing re-drives the
@@ -1902,6 +1930,9 @@ func (dt *DiffTracker) reconcileServices(syncOps *SyncDiffTrackerReturnType, ser
 				}
 			}
 			config := NewInboundServiceConfig(serviceName, inboundConfig)
+			if svc != nil {
+				config.Namespace, config.Name = svc.Namespace, svc.Name
+			}
 			logger.V(5).Info("Called AddService for load balancer", "serviceUID", serviceName)
 			if err := dt.AddService(config); err != nil {
 				logger.Error(err, "Could not admit inbound service", "serviceUID", serviceName)

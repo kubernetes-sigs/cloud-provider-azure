@@ -318,7 +318,7 @@ func TestGetServiceBySGWName_ColdListerCacheFallsBackToApiserverGet(t *testing.T
 	}
 }
 
-func TestUpdateServiceLoadBalancerStatus_DualStackSafeThroughLister(t *testing.T) {
+func TestUpdateServiceLoadBalancerStatus_PreservesLiveIngressWithStaleLister(t *testing.T) {
 	svc := &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns", UID: "uid-1"},
 		Status: v1.ServiceStatus{
@@ -330,28 +330,70 @@ func TestUpdateServiceLoadBalancerStatus_DualStackSafeThroughLister(t *testing.T
 			},
 		},
 	}
+	cached := svc.DeepCopy()
+	cached.Status.LoadBalancer.Ingress = nil
+	kube := fake.NewSimpleClientset(svc)
 	dt := newTestDiffTracker()
-	dt.kubeClient = fake.NewSimpleClientset(svc)
-	dt.serviceLister = serviceListerWith(t, svc)
+	dt.kubeClient = kube
+	dt.serviceLister = serviceListerWith(t, cached)
 	dt.trackService("uid-1", "ns", "svc")
 
-	err := dt.updateServiceLoadBalancerStatus(context.Background(), inboundServiceName("uid-1"), "10.0.0.1")
-	assert.NoError(t, err)
-
-	got, err := dt.kubeClient.CoreV1().Services("ns").Get(context.Background(), "svc", metav1.GetOptions{})
-	assert.NoError(t, err)
-	var ips, hosts []string
-	for _, ing := range got.Status.LoadBalancer.Ingress {
-		if ing.IP != "" {
-			ips = append(ips, ing.IP)
-		}
-		if ing.Hostname != "" {
-			hosts = append(hosts, ing.Hostname)
-		}
+	for range 2 {
+		assert.NoError(t, dt.updateServiceLoadBalancerStatus(context.Background(), ServiceName(svc), "10.0.0.1"))
 	}
-	assert.Contains(t, ips, "10.0.0.1")
-	assert.Contains(t, ips, "2001:db8::1")
-	assert.Contains(t, hosts, "example.com")
+	assert.Zero(t, serviceLists(kube))
+	assert.Equal(t, 1, statusWrites(kube), "the second publication is a no-op against live status")
+	got, err := kube.CoreV1().Services("ns").Get(context.Background(), "svc", metav1.GetOptions{})
+	if assert.NoError(t, err) {
+		assert.Equal(t, []v1.LoadBalancerIngress{{IP: "2001:db8::1"}, {Hostname: "example.com"}, {IP: "10.0.0.1"}}, got.Status.LoadBalancer.Ingress)
+	}
+}
+
+func TestUpdateServiceLoadBalancerStatus_RechecksServiceOnConflict(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replaced=%t", replaced), func(t *testing.T) {
+			svc := newInboundService("uid-1")
+			svc.ResourceVersion = "1"
+			kube := fake.NewSimpleClientset(svc)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.serviceLister = serviceListerWith(t, svc)
+			dt.trackService(string(svc.UID), svc.Namespace, svc.Name)
+			changed := svc.DeepCopy()
+			changed.ResourceVersion = "2"
+			changed.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{Hostname: "concurrent.example"}}
+			if replaced {
+				changed.UID = "uid-2"
+			}
+			var versions []string
+			kube.PrependReactor("update", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				written := action.(k8stesting.UpdateAction).GetObject().(*v1.Service)
+				versions = append(versions, written.ResourceVersion)
+				if len(versions) == 1 {
+					if err := kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("services"), changed, svc.Namespace); err != nil {
+						return true, nil, err
+					}
+					return true, nil, apierrors.NewConflict(v1.Resource("services"), svc.Name, errors.New("changed"))
+				}
+				return false, nil, nil
+			})
+
+			err := dt.updateServiceLoadBalancerStatus(context.Background(), ServiceName(svc), "10.0.0.1")
+			want := changed.Status.LoadBalancer.Ingress
+			if replaced {
+				assert.True(t, apierrors.IsNotFound(err))
+				assert.Equal(t, []string{"1"}, versions)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, []string{"1", "2"}, versions)
+				want = append(want, v1.LoadBalancerIngress{IP: "10.0.0.1"})
+			}
+			got, err := kube.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
+			if assert.NoError(t, err) {
+				assert.Equal(t, want, got.Status.LoadBalancer.Ingress)
+			}
+		})
+	}
 }
 
 // TestRemoveServiceLoadBalancerIngressIP_ReadsPastTheInformerCache pins that the withdrawal reads
@@ -370,7 +412,8 @@ func TestRemoveServiceLoadBalancerIngressIP_ReadsPastTheInformerCache(t *testing
 	dt.serviceLister = serviceListerWith(t, cached)
 	dt.trackService("uid-1", "ns", "svc")
 
-	assert.NoError(t, dt.removeServiceLoadBalancerIngressIP(context.Background(), inboundServiceName("uid-1"), "20.1.2.3"))
+	_, err := dt.removeServiceLoadBalancerIngressIP(context.Background(), inboundServiceName("uid-1"), "20.1.2.3", "")
+	assert.NoError(t, err)
 
 	assert.Zero(t, serviceLists(kube), "the Service must be read by name, not by listing every Service")
 	got, err := kube.CoreV1().Services("ns").Get(context.Background(), "svc", metav1.GetOptions{})
@@ -394,7 +437,8 @@ func TestRemoveServiceLoadBalancerIngressIP_FallsBackToListWhenTheReadFails(t *t
 	dt.kubeClient = kube
 	dt.trackService("uid-1", "ns", "svc")
 
-	assert.NoError(t, dt.removeServiceLoadBalancerIngressIP(context.Background(), inboundServiceName("uid-1"), "20.1.2.3"))
+	_, err := dt.removeServiceLoadBalancerIngressIP(context.Background(), inboundServiceName("uid-1"), "20.1.2.3", "")
+	assert.NoError(t, err)
 
 	got, err := kube.Tracker().Get(v1.SchemeGroupVersion.WithResource("services"), "ns", "svc")
 	if assert.NoError(t, err) {
@@ -409,7 +453,7 @@ func TestRemoveServiceLoadBalancerIngressIP_KeepsAConcurrentStatusWrite(t *testi
 	svc := &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns", UID: "uid-1", ResourceVersion: "1"},
 		Status: v1.ServiceStatus{LoadBalancer: v1.LoadBalancerStatus{
-			Ingress: []v1.LoadBalancerIngress{{IP: "20.1.2.3"}, {IP: "2001:db8::1"}},
+			Ingress: []v1.LoadBalancerIngress{{IP: "2001:db8::ab"}, {IP: "20.1.2.3"}},
 		}},
 	}
 	kube := fake.NewSimpleClientset(svc)
@@ -420,6 +464,7 @@ func TestRemoveServiceLoadBalancerIngressIP_KeepsAConcurrentStatusWrite(t *testi
 			concurrentWrite = false
 			changed := svc.DeepCopy()
 			changed.ResourceVersion = "2"
+			changed.Status.LoadBalancer.Ingress[0].IP = "2001:0DB8:0:0:0:0:0:AB"
 			changed.Status.LoadBalancer.Ingress = append(changed.Status.LoadBalancer.Ingress, v1.LoadBalancerIngress{Hostname: "example.com"})
 			if err := kube.Tracker().Update(services, changed, "ns"); err != nil {
 				return true, nil, err
@@ -440,12 +485,36 @@ func TestRemoveServiceLoadBalancerIngressIP_KeepsAConcurrentStatusWrite(t *testi
 	dt.kubeClient = kube
 	dt.trackService("uid-1", "ns", "svc")
 
-	assert.NoError(t, dt.removeServiceLoadBalancerIngressIP(context.Background(), inboundServiceName("uid-1"), "20.1.2.3"))
+	_, err := dt.removeServiceLoadBalancerIngressIP(context.Background(), inboundServiceName("uid-1"),
+		"2001:db8::ab", "2001:0DB8:0:0:0:0:0:AB")
+	assert.NoError(t, err)
 
 	got, err := kube.CoreV1().Services("ns").Get(context.Background(), "svc", metav1.GetOptions{})
 	if assert.NoError(t, err) {
-		assert.Equal(t, []v1.LoadBalancerIngress{{IP: "2001:db8::1"}, {Hostname: "example.com"}}, got.Status.LoadBalancer.Ingress)
+		assert.Equal(t, []v1.LoadBalancerIngress{{IP: "20.1.2.3"}, {Hostname: "example.com"}}, got.Status.LoadBalancer.Ingress)
 	}
+}
+
+func TestRemoveServiceLoadBalancerIngressIP_RechecksConfirmedAddressOnConflict(t *testing.T) {
+	svc := deletionTestService()
+	svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "2001:db8::1"}}
+	kube := fake.NewSimpleClientset(svc)
+	kube.PrependReactor("update", "services", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		changed := svc.DeepCopy()
+		changed.Status.LoadBalancer.Ingress = append(changed.Status.LoadBalancer.Ingress, v1.LoadBalancerIngress{IP: "2001:0DB8::AB"})
+		if err := kube.Tracker().Update(a.GetResource(), changed, svc.Namespace); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewConflict(v1.Resource("services"), svc.Name, errors.New("ingress changed"))
+	})
+	dt := newTestDiffTracker()
+	dt.kubeClient = kube
+	dt.trackService(string(svc.UID), svc.Namespace, svc.Name)
+
+	advertised, err := dt.removeServiceLoadBalancerIngressIP(t.Context(), ServiceName(svc), "2001:db8::1", "2001:db8::ab")
+	assert.ErrorContains(t, err, "does not confirm")
+	assert.Equal(t, "2001:db8::ab", advertised)
+	assert.Equal(t, 1, statusWrites(kube), "the conflicting read must stop a second withdrawal")
 }
 
 type fixedStatusTransport struct {
@@ -916,16 +985,144 @@ func TestPublicIPConditionalDeletion(t *testing.T) {
 	}
 }
 
+func TestInboundPublicIPVersionedUpdate(t *testing.T) {
+	const name = "svc-lb"
+	for _, tc := range []struct {
+		name     string
+		replaced bool
+		staleDNS bool
+	}{
+		{name: "clear IP tags with asynchronous completion"},
+		{name: "concurrent edit", replaced: true},
+		{name: "final GET contradicts DNS clear", staleDNS: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := testConfig()
+			config.ClusterName = "cluster"
+			config.EnableIPTagMutationForExistingPublicIP = true
+			request := makeInboundConfig(80)
+			if tc.staleDNS {
+				request.DNSLabel = ptr.To("")
+			} else {
+				request.IPTags = map[string]string{}
+			}
+			desired, _, _, err := buildInboundServiceResources(name, request, config)
+			if !assert.NoError(t, err) {
+				return
+			}
+			current := nsgCopy(desired)
+			current.Etag = ptr.To("current")
+			current.Properties.IPAddress = ptr.To("192.0.2.10")
+			current.Properties.DNSSettings = &armnetwork.PublicIPAddressDNSSettings{DomainNameLabel: ptr.To("old")}
+			current.Properties.IPTags = ipTagsFromMap(map[string]string{"FirstPartyUsage": "/Prod"})
+			current.Properties.IPConfiguration = &armnetwork.IPConfiguration{ID: ptr.To(inboundFrontendID(name, config))}
+			current.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			var methods []string
+			transport := armNetworkTransportFunc(func(req *http.Request) (*http.Response, error) {
+				methods = append(methods, req.Method)
+				status := http.StatusOK
+				headers := http.Header{"Content-Type": {"application/json"}}
+				var response any = current
+				switch req.Method {
+				case http.MethodGet:
+					assert.Empty(t, req.Header.Get("If-Match"))
+					if req.URL.Path == "/operations/pip-update" {
+						if tc.staleDNS {
+							current.Properties.DNSSettings = &armnetwork.PublicIPAddressDNSSettings{DomainNameLabel: ptr.To("old")}
+							current.Etag = ptr.To("concurrent")
+						}
+						response = map[string]string{"status": "Succeeded"}
+					} else {
+						assert.Equal(t, *desired.ID, req.URL.Path)
+					}
+				case http.MethodPut:
+					assert.Equal(t, *desired.ID, req.URL.Path)
+					assert.Equal(t, "current", req.Header.Get("If-Match"))
+					var sent armnetwork.PublicIPAddress
+					if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {
+						return nil, err
+					}
+					assert.True(t, ownsPublicIP(&sent))
+					assert.Equal(t, "ns/svc", derefString(sent.Tags[consts.ServiceTagKey]))
+					assert.Equal(t, "cluster", derefString(sent.Tags[consts.ClusterNameKey]))
+					if assert.NotNil(t, sent.Properties) {
+						if tc.staleDNS {
+							assert.Nil(t, sent.Properties.DNSSettings)
+							assert.Equal(t, current.Properties.IPTags, sent.Properties.IPTags)
+						} else {
+							assert.Equal(t, []*armnetwork.IPTag{}, sent.Properties.IPTags)
+							assert.Equal(t, current.Properties.DNSSettings, sent.Properties.DNSSettings)
+						}
+					}
+					if tc.replaced {
+						status = http.StatusPreconditionFailed
+					} else {
+						status = http.StatusCreated
+						headers.Set("Azure-AsyncOperation", "https://management.azure.com/operations/pip-update")
+						current = sent
+						current.Etag = ptr.To("new")
+						response = map[string]any{"properties": map[string]string{"provisioningState": "Updating"}}
+					}
+				default:
+					return nil, fmt.Errorf("unexpected request %s", req.Method)
+				}
+				if status >= 400 {
+					response = map[string]any{"error": map[string]string{"code": http.StatusText(status), "message": "test response"}}
+				}
+				body, err := json.Marshal(response)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: status, Header: headers,
+					Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
+			})
+			client, err := publicipaddressclient.New("sub", fakeCredential{}, &arm.ClientOptions{
+				ClientOptions: azcore.ClientOptions{Transport: transport, Retry: policy.RetryOptions{MaxRetries: -1}},
+			})
+			if !assert.NoError(t, err) {
+				return
+			}
+			factory := mock_azclient.NewMockClientFactory(gomock.NewController(t))
+			factory.EXPECT().GetPublicIPAddressClient().Return(client).AnyTimes()
+			dt := &DiffTracker{networkClientFactory: factory, config: config}
+			result, err := newTestServiceUpdater(dt).reconcileInboundPublicIP(context.Background(), desired, request, "ns/svc", nil, true)
+			if tc.replaced {
+				assert.Equal(t, []string{http.MethodGet, http.MethodPut}, methods)
+				var conflict *azcore.ResponseError
+				if assert.ErrorAs(t, err, &conflict) {
+					assert.Equal(t, http.StatusPreconditionFailed, conflict.StatusCode)
+				}
+				assert.False(t, isTerminalError(err))
+			} else if tc.staleDNS {
+				assert.Equal(t, []string{http.MethodGet, http.MethodPut, http.MethodGet, http.MethodGet}, methods)
+				assert.Nil(t, result)
+				assert.ErrorContains(t, err, "did not confirm the requested metadata")
+				assert.False(t, isTerminalError(err))
+			} else if assert.NoError(t, err) && assert.NotNil(t, result) {
+				assert.Equal(t, []string{http.MethodGet, http.MethodPut, http.MethodGet, http.MethodGet}, methods)
+				assert.Equal(t, "new", derefString(result.Etag))
+				assert.Equal(t, []*armnetwork.IPTag{}, result.Properties.IPTags)
+			}
+		})
+	}
+}
+
 func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 	const address = "20.1.2.3"
 	for _, tc := range []struct {
 		name        string
+		confirmed   string
 		wantWrites  int
 		wantDeletes int
 		wantGone    bool
 		wantErr     bool
 	}{
 		{name: "owned", wantWrites: 1, wantDeletes: 1, wantGone: true},
+		{name: "failed LB", wantWrites: 1, wantDeletes: 1, wantGone: true},
+		{name: "matching owners", wantWrites: 1, wantDeletes: 1, wantGone: true},
+		{name: "foreign cluster"},
+		{name: "foreign service"},
+		{name: "another frontend"},
 		{name: "untagged"},
 		{name: "legacy marker"},
 		{name: "missing ETag", wantErr: true},
@@ -933,6 +1130,11 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 		{name: "owner changed after withdrawal", wantWrites: 1, wantDeletes: 1, wantErr: true},
 		{name: "no allocated address", wantDeletes: 1, wantGone: true},
 		{name: "no properties", wantDeletes: 1, wantGone: true},
+		{name: "no properties after publication", confirmed: address, wantErr: true},
+		{name: "changed address after publication", confirmed: address, wantErr: true},
+		{name: "missing address after failed repair", confirmed: address, wantErr: true},
+		{name: "pending allocation only", wantDeletes: 1, wantGone: true},
+		{name: "confirmed address already withdrawn", confirmed: "20.1.2.4", wantDeletes: 1, wantGone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := deletionTestService()
@@ -942,6 +1144,15 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 			pipName := PublicIPName(serviceName)
 			live := publicIPWithAddress(address)
 			switch tc.name {
+			case "matching owners":
+				live.Tags[consts.ClusterNameKey] = ptr.To("cluster")
+				live.Tags[consts.ServiceTagKey] = ptr.To(svc.Namespace + "/" + svc.Name)
+			case "foreign cluster":
+				live.Tags[consts.LegacyClusterNameKey] = ptr.To("not-our-cluster")
+			case "foreign service":
+				live.Tags[consts.ServiceTagKey] = ptr.To("other/svc")
+			case "another frontend":
+				live.Properties.IPConfiguration = &armnetwork.IPConfiguration{ID: ptr.To(inboundFrontendID("other-lb", testConfig()))}
 			case "untagged":
 				live.Tags = nil
 			case "legacy marker":
@@ -950,10 +1161,12 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 				live.Etag = nil
 			case "wildcard ETag":
 				live.Etag = ptr.To("*")
-			case "no allocated address":
+			case "no allocated address", "missing address after failed repair", "pending allocation only", "confirmed address already withdrawn":
 				live.Properties.IPAddress = nil
-			case "no properties":
+			case "no properties", "no properties after publication":
 				live.Properties = nil
+			case "changed address after publication":
+				live.Properties.IPAddress = ptr.To("20.1.2.4")
 			}
 			kube.PrependReactor("update", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				if tc.name == "owner changed after withdrawal" && action.GetSubresource() == "status" {
@@ -1012,11 +1225,26 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 			factory.EXPECT().GetPublicIPAddressClient().Return(client).AnyTimes()
 			factory.EXPECT().GetLoadBalancerClient().Return(lb).AnyTimes()
 			factory.EXPECT().GetServiceGatewayClient().Return(sgw).AnyTimes()
+			pending := tc.name == "missing address after failed repair" || tc.name == "pending allocation only"
+			if tc.name == "failed LB" || pending {
+				failed := servingLB(t, serviceName, managedPublicIPID(pipName, testConfig()), testConfig())
+				failed.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+				lb.EXPECT().Get(gomock.Any(), "rg", serviceName, nil).Return(failed, nil)
+			} else if tc.confirmed == "" {
+				lb.EXPECT().Get(gomock.Any(), "rg", serviceName, nil).Return(nil, notFoundError())
+			}
 			lb.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(nil)
 			sgw.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
 			dt := deletionTestDiffTracker(kube, factory)
-			dt.pendingServiceOps[serviceName].Config.Namespace = svc.Namespace
-			dt.pendingServiceOps[serviceName].Config.Name = svc.Name
+			dt.config.ClusterName = "cluster"
+			op := dt.pendingServiceOps[serviceName]
+			op.Config.Namespace, op.Config.Name = svc.Namespace, svc.Name
+			if tc.confirmed != "" || pending {
+				op.publicIP = &publicIPBinding{id: managedPublicIPID(pipName, dt.config), address: tc.confirmed}
+				if pending {
+					op.publicIP.pendingAddress = address
+				}
+			}
 			called := false
 			su := deletionTestUpdater(dt, func(name string, ok bool, err error) {
 				called = true

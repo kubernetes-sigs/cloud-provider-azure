@@ -53,6 +53,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/securitygroupclient/mock_securitygroupclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient/mock_servicegatewayclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	providerconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/servicegateway/difftracker"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -68,6 +69,7 @@ func TestDiffTrackerConfig(t *testing.T) {
 	config.VnetResourceGroup = "vnet-resource-group"
 	config.SecurityGroupName = "cluster-nsg"
 	config.SecurityGroupResourceGroup = "nsg-resource-group"
+	config.EnableIPTagMutationForExistingPublicIP = true
 
 	diffTrackerConfig := diffTrackerConfig(config)
 
@@ -79,6 +81,7 @@ func TestDiffTrackerConfig(t *testing.T) {
 	assert.Equal(t, "vnet-resource-group", diffTrackerConfig.VNetResourceGroup)
 	assert.Equal(t, "cluster-nsg", diffTrackerConfig.SecurityGroupName)
 	assert.Equal(t, "nsg-resource-group", diffTrackerConfig.SecurityGroupResourceGroup)
+	assert.True(t, diffTrackerConfig.EnableIPTagMutationForExistingPublicIP)
 	assert.Contains(t, diffTrackerConfig.ServiceGatewayResourceID(), "/subscriptions/network-subscription/")
 	assert.Equal(t, 400*time.Millisecond, diffTrackerConfig.LocationsUpdateInterval,
 		"an unset serviceGatewayLocationsUpdateIntervalInMilliseconds must default to 400ms")
@@ -172,12 +175,13 @@ func TestRuntimeStart(t *testing.T) {
 	tracker := &difftracker.DiffTracker{}
 	initializeRuntimeDiffTracker = func(
 		ctx context.Context,
-		_ difftracker.Config,
+		config difftracker.Config,
 		_ azclient.ClientFactory,
 		factory azclient.ClientFactory,
 		nodes difftracker.NSGNodeProvider,
 		_ kubernetes.Interface,
 	) (*difftracker.DiffTracker, error) {
+		assert.Equal(t, "cluster", config.ClusterName)
 		runtimeCtx = ctx
 		computeClientFactory, nodeProvider = factory, nodes
 		return tracker, nil
@@ -192,6 +196,7 @@ func TestRuntimeStart(t *testing.T) {
 	factory := mock_azclient.NewMockClientFactory(gomock.NewController(t))
 	nodes := &struct{ difftracker.NSGNodeProvider }{}
 	runtime := NewRuntime(providerconfig.Config{ServiceGatewayEnabled: true}, nil, factory, nodes, kubeClient)
+	runtime.SetClusterName("cluster")
 	runtime.SetEventRecorder(record.NewFakeRecorder(1))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -756,9 +761,33 @@ func TestRuntimeStart_DrainsOnlyNodesDeletedDuringInitialization(t *testing.T) {
 			}
 			return nil
 		}).AnyTimes()
-	mockLB.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	const networkID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network"
+	lbID := networkID + "/loadBalancers/" + serviceName
+	pipName := difftracker.PublicIPName(serviceName)
+	pipID := networkID + "/publicIPAddresses/" + pipName
+	mockLB.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.LoadBalancer{{
+		Name: ptr.To(serviceName), ID: ptr.To(lbID),
+		SKU: &armnetwork.LoadBalancerSKU{Name: ptr.To(armnetwork.LoadBalancerSKUName(consts.LoadBalancerARMSKUService))},
+		Properties: &armnetwork.LoadBalancerPropertiesFormat{
+			ProvisioningState: ptr.To(armnetwork.ProvisioningStateSucceeded),
+			FrontendIPConfigurations: []*armnetwork.FrontendIPConfiguration{{
+				Name:       ptr.To("frontend"),
+				Properties: &armnetwork.FrontendIPConfigurationPropertiesFormat{PublicIPAddress: &armnetwork.PublicIPAddress{ID: ptr.To(pipID)}},
+			}},
+		},
+	}}, nil)
 	mockNAT.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
-	mockPIP.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	mockPIP.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.PublicIPAddress{{
+		Name: ptr.To(pipName), ID: ptr.To(pipID), Location: ptr.To("eastus"),
+		SKU:  &armnetwork.PublicIPAddressSKU{Name: ptr.To(armnetwork.PublicIPAddressSKUNameStandardV2)},
+		Tags: map[string]*string{consts.ServiceGatewayManagedTagKey: ptr.To(consts.ServiceGatewayManagedTagValue)},
+		Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+			ProvisioningState: ptr.To(armnetwork.ProvisioningStateSucceeded),
+			IPAddress:         ptr.To("203.0.113.1"), PublicIPAddressVersion: ptr.To(armnetwork.IPVersionIPv4),
+			PublicIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
+			IPConfiguration:          &armnetwork.IPConfiguration{ID: ptr.To(lbID + "/frontendIPConfigurations/frontend")},
+		},
+	}}, nil)
 	registered := func() map[string]string {
 		mu.Lock()
 		defer mu.Unlock()

@@ -415,7 +415,7 @@ func (dt *DiffTracker) discoverNICPolicies(ctx context.Context, nodes map[string
 					rejectedServices[uid] = false
 					if registered && service != nil && service.Spec.Type == v1.ServiceTypeLoadBalancer &&
 						service.DeletionTimestamp == nil && service.Spec.LoadBalancerClass == nil {
-						_, admissionErr := AdmitInboundService(service)
+						_, admissionErr := dt.admitRegisteredService(uid, service)
 						rejectedServices[uid] = admissionErr != nil
 					}
 				}
@@ -593,38 +593,9 @@ func (dt *DiffTracker) recoverNICLocationOwners(ctx context.Context, nodes map[s
 	}
 }
 
-func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.LoadBalancer, publicIP string, policies []nsgService, published sets.Set[string]) (*InboundConfig, error) {
-	resourcePrefix := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network",
-		dt.config.networkResourceSubscriptionID(), dt.config.ResourceGroup)
-	lbID := resourcePrefix + "/loadBalancers/" + uid
-	if lb == nil || !strings.EqualFold(ptr.Deref(lb.ID, ""), lbID) || lb.Properties == nil ||
-		!strings.EqualFold(string(ptr.Deref(lb.Properties.ProvisioningState, "")), string(armnetwork.ProvisioningStateSucceeded)) {
-		return nil, fmt.Errorf("serving LB %q has no matching settled baseline", uid)
-	}
-	p := lb.Properties
-	if lb.SKU == nil || !strings.EqualFold(string(ptr.Deref(lb.SKU.Name, "")), consts.LoadBalancerARMSKUService) ||
-		p.Scope != nil && *p.Scope != armnetwork.LoadBalancerScopePublic || len(p.FrontendIPConfigurations) != 1 {
-		return nil, fmt.Errorf("serving LB %q is not a single-frontend public Service load balancer", uid)
-	}
-	frontend := p.FrontendIPConfigurations[0]
-	if frontend == nil || frontend.Properties == nil || frontend.Properties.PublicIPAddress == nil ||
-		!strings.EqualFold(ptr.Deref(frontend.Properties.PublicIPAddress.ID, ""), resourcePrefix+"/publicIPAddresses/"+PublicIPName(uid)) {
-		return nil, fmt.Errorf("serving LB %q has no matching public IP", uid)
-	}
-	address, err := netip.ParseAddr(publicIP)
-	if err != nil {
-		return nil, fmt.Errorf("serving LB %q has no allocated public IP: %w", uid, err)
-	}
-	for backend := range published {
-		ip, parseErr := netip.ParseAddr(backend)
-		if parseErr != nil || ip.Zone() != "" || address.Zone() != "" || ip.Unmap().Is6() != address.Unmap().Is6() {
-			return nil, fmt.Errorf("serving LB %q has an incompatible published backend %q", uid, backend)
-		}
-	}
-	config := &InboundConfig{IPFamilies: []string{string(v1.IPv4Protocol)}}
-	if address.Unmap().Is6() {
-		config.IPFamilies[0] = string(v1.IPv6Protocol)
-	}
+func servingInboundRules(uid string, lb *armnetwork.LoadBalancer) (*InboundConfig, error) {
+	lbID, p := *lb.ID, lb.Properties
+	config := &InboundConfig{}
 	ports, err := loadBalancerBackendPorts(lb)
 	if err != nil {
 		return nil, fmt.Errorf("serving LB %q has an invalid backend-port baseline: %w", uid, err)
@@ -652,15 +623,100 @@ func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.Lo
 		config.FrontendPorts = append(config.FrontendPorts, PortMapping{Port: *r.FrontendPort, Protocol: protocol})
 		config.BackendPorts = append(config.BackendPorts, PortMapping{Port: *r.BackendPort, Protocol: protocol})
 	}
+	return config, nil
+}
+
+func confirmInboundRules(name string, lb *armnetwork.LoadBalancer, desired *InboundConfig) error {
+	if desired == nil || len(desired.FrontendPorts) == 0 {
+		if len(lb.Properties.LoadBalancingRules) != 0 {
+			return fmt.Errorf("load balancer %q returned unexpected rules", name)
+		}
+		return nil
+	}
+	applied, err := servingInboundRules(name, lb)
+	if err != nil {
+		return err
+	}
+	if len(applied.FrontendPorts) != len(desired.FrontendPorts) ||
+		ptr.Deref(applied.IdleTimeoutMinutes, inboundIdleTimeoutMinMinutes) != ptr.Deref(desired.IdleTimeoutMinutes, inboundIdleTimeoutMinMinutes) {
+		return fmt.Errorf("load balancer %q did not confirm the requested rules", name)
+	}
+	// ARM need not return rules in Service port order.
+	ports := make(map[PortMapping]PortMapping, len(applied.FrontendPorts))
+	for i, frontend := range applied.FrontendPorts {
+		ports[frontend] = applied.BackendPorts[i]
+	}
+	for i, frontend := range desired.FrontendPorts {
+		frontend.Protocol = strings.ToUpper(frontend.Protocol)
+		backend := frontend
+		if i < len(desired.BackendPorts) {
+			backend.Port = desired.BackendPorts[i].Port
+		}
+		if ports[frontend] != backend {
+			return fmt.Errorf("load balancer %q did not confirm the mapping for %v", name, frontend)
+		}
+		delete(ports, frontend)
+	}
+	return nil
+}
+
+type servingBaseline struct {
+	config        ServiceConfig
+	retainedPorts []PortMapping
+	address       string
+}
+
+func (b *servingBaseline) matchesAllocation(binding *publicIPBinding, cfg Config) bool {
+	return binding != nil && (b.address == "" || b.address == binding.allocatedAddress()) &&
+		binding.validate(b.config.ServiceName, b.config.InboundConfig, cfg) == nil
+}
+
+func (dt *DiffTracker) recoverServingInboundLocked(uid string, service *v1.Service, lb *armnetwork.LoadBalancer, policies []nsgService, published sets.Set[string]) error {
+	id, err := inboundFrontendReference(uid, lb, dt.config)
+	if err != nil {
+		return err
+	}
+	config, err := servingInboundRules(uid, lb)
+	if err != nil {
+		return err
+	}
+	var family v1.IPFamily
+	for backend := range published {
+		ip, err := netip.ParseAddr(backend)
+		current := v1.IPv4Protocol
+		if ip.Unmap().Is6() {
+			current = v1.IPv6Protocol
+		}
+		if err != nil || ip.Zone() != "" || family != "" && current != family {
+			return fmt.Errorf("serving LB %q has an incompatible published backend %q", uid, backend)
+		}
+		family = current
+	}
+	config.IPFamilies = []string{string(family)}
+	if !strings.EqualFold(id.String(), managedPublicIPID(PublicIPName(uid), dt.config)) {
+		config.PIPName = id.Name
+		if !isClusterResourceGroup(id, dt.config) {
+			config.PIPResourceGroup = id.ResourceGroupName
+		}
+	}
+	baseline := &servingBaseline{config: NewInboundServiceConfig(uid, config), retainedPorts: slices.Clone(config.BackendPorts)}
+	baseline.config.Namespace, baseline.config.Name = service.Namespace, service.Name
 	covered := sets.New[string]()
 	for _, policy := range policies {
 		if !slices.ContainsFunc(policy.addresses, func(ip netip.Addr) bool { return published.Has(ip.String()) }) {
 			continue
 		}
 		if policy.sources == nil || covered.Len() > 0 && !slices.Equal(config.AllowedIPRanges, policy.sources) {
-			return nil, fmt.Errorf("serving LB %q has inconsistent recovered source policies", uid)
+			return fmt.Errorf("serving LB %q has inconsistent recovered source policies", uid)
 		}
-		config.AllowedIPRanges = slices.Clone(policy.sources)
+		if covered.Len() == 0 {
+			config.AllowedIPRanges = slices.Clone(policy.sources)
+		}
+		for _, port := range policy.ports {
+			if !slices.Contains(baseline.retainedPorts, port) {
+				baseline.retainedPorts = append(baseline.retainedPorts, port)
+			}
+		}
 		for _, ip := range policy.addresses {
 			if published.Has(ip.String()) {
 				covered.Insert(ip.String())
@@ -668,15 +724,113 @@ func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.Lo
 		}
 	}
 	if covered.Len() > 0 && covered.Len() != published.Len() {
-		return nil, fmt.Errorf("serving LB %q has incomplete source-policy coverage", uid)
+		return fmt.Errorf("serving LB %q has incomplete source-policy coverage", uid)
 	}
 	if err := ValidateInboundConfig(config); err != nil {
-		return nil, err
+		return err
 	}
-	return config, nil
+	state := *lb.Properties.ProvisioningState
+	binding := dt.startupPublicIPs[uid]
+	if binding == nil && (state == armnetwork.ProvisioningStateSucceeded || state == armnetwork.ProvisioningStateUpdating) {
+		// A withdrawal may remove the last published address and its NIC rules before the next retry.
+		for _, ingress := range service.Status.LoadBalancer.Ingress {
+			if matchesIPFamily(config, ingress.IP) {
+				address := canonicalIP(ingress.IP)
+				if baseline.address != "" && baseline.address != address {
+					return fmt.Errorf("serving LB %q has conflicting ingress addresses", uid)
+				}
+				baseline.address = address
+			}
+		}
+		if dt.deferredServing == nil {
+			dt.deferredServing = make(map[string]*servingBaseline)
+		}
+		dt.deferredServing[uid] = baseline
+		return nil
+	}
+	if state != armnetwork.ProvisioningStateSucceeded || !baseline.matchesAllocation(binding, dt.config) || binding.address == "" {
+		return fmt.Errorf("serving LB %q has no confirmed public frontend", uid)
+	}
+	dt.installServingLocked(baseline, binding)
+	return nil
 }
 
-func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Service, loadBalancers map[string]*armnetwork.LoadBalancer, pipNameToIP map[string]string, policies map[string][]nsgService) {
+func (dt *DiffTracker) installServingLocked(baseline *servingBaseline, binding *publicIPBinding) {
+	config := baseline.config
+	uid := config.ServiceName
+	delete(dt.deferredServing, uid)
+	dt.pendingServiceOps[uid] = &ServiceOperationState{
+		ServiceName: uid, Config: config, State: StateCreated, LastAppliedConfig: &config,
+		publicIP: binding, RetainedBackendPorts: baseline.retainedPorts,
+		CreatedAt: time.Now(), CorrelationID: uuid.NewString(),
+	}
+	dt.mayHaveNICPolicies = dt.mayHaveNICPolicies || nsgPolicyEnabled(config.InboundConfig)
+	dt.markServiceNICPoliciesDirtyLocked(uid)
+}
+
+// A static rejection precedes the allocation read. Selector and metadata rejections already have it.
+func (dt *DiffTracker) retryServingRecovery(ctx context.Context, service *v1.Service, lb *armnetwork.LoadBalancer, binding *publicIPBinding) {
+	if service == nil || serviceNeedsFinalizerRecovery(service) {
+		return
+	}
+	uid := ServiceName(service)
+	dt.mu.Lock()
+	baseline := dt.deferredServing[uid]
+	dt.mu.Unlock()
+	if baseline == nil || dt.kubeClient == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, getNRPOperationTimeout())
+	defer cancel()
+	config := baseline.config
+	if binding == nil {
+		var err error
+		binding, lb, err = dt.readInboundAllocation(ctx, config, true, service, nil)
+		if err != nil {
+			dt.logger.V(4).Info("Could not verify the serving allocation", "service", uid, "err", err)
+			return
+		}
+	}
+	if lb == nil || !strings.EqualFold(derefString(lb.Name), uid) || !baseline.matchesAllocation(binding, dt.config) ||
+		binding.address == "" || confirmInboundRules(uid, lb, config.InboundConfig) != nil {
+		return
+	}
+	live, err := dt.getServiceByNamespaceName(ctx, nil, config.Namespace, config.Name)
+	if err != nil || live.UID != service.UID || serviceNeedsFinalizerRecovery(live) || binding.checkServiceAllocation(live) != nil {
+		return
+	}
+	requested, err := AdmitInboundService(live)
+	if err == nil && requested != nil {
+		err = binding.validate(uid, requested, dt.config)
+	}
+	var rejected *InboundConfigValidationError
+	if !errors.As(err, &rejected) {
+		return
+	}
+
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if ctx.Err() != nil || dt.deferredServing[uid] != baseline || dt.pendingServiceOps[uid] != nil || dt.isReservedServiceLocked(uid) ||
+		!dt.K8sResources.Services.Has(uid) || !dt.NRPResources.LoadBalancers.Has(uid) {
+		return
+	}
+	dt.installServingLocked(baseline, binding)
+	dt.pendingServiceOps[uid].ingressPending = !hasIngressForFamily(live, config.InboundConfig)
+	dt.triggerLocationsUpdater()
+}
+
+func (dt *DiffTracker) admitRegisteredService(name string, service *v1.Service) (*InboundConfig, error) {
+	inbound, err := AdmitInboundService(service)
+	if err != nil {
+		return nil, err
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	return inbound, dt.validatePublicIPLocked(name, inbound)
+}
+
+func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Service, loadBalancers map[string]*armnetwork.LoadBalancer, policies map[string][]nsgService) {
 	var published map[string]sets.Set[string]
 	for uid, service := range services {
 		if service == nil || service.Spec.Type != v1.ServiceTypeLoadBalancer || service.DeletionTimestamp != nil || service.Spec.LoadBalancerClass != nil {
@@ -686,7 +840,7 @@ func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Se
 		registered := dt.NRPResources.LoadBalancers.Has(uid)
 		dt.mu.Unlock()
 		if registered {
-			inbound, err := AdmitInboundService(service)
+			inbound, err := dt.admitRegisteredService(uid, service)
 			if err != nil {
 				dt.logger.Error(err, "Kept a Service rejected by inbound admission without provisioning or changing it", "serviceUID", uid)
 				dt.mu.Lock()
@@ -714,33 +868,11 @@ func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Se
 					dt.mu.Unlock()
 					continue
 				}
-				inbound, err = dt.recoverServingInboundConfig(uid, loadBalancers[uid], pipNameToIP[strings.ToLower(PublicIPName(uid))], policies[uid], published[uid])
-				if err != nil {
-					dt.mu.Unlock()
-					dt.logger.Error(err, "Could not recover the existing serving configuration", "serviceUID", uid)
-					continue
-				}
-				config := NewInboundServiceConfig(uid, inbound)
-				config.Namespace, config.Name = service.Namespace, service.Name
-				// Observed serving state is not permission to apply the rejected desired spec.
-				op := &ServiceOperationState{
-					ServiceName: uid, Config: config, State: StateCreated, LastAppliedConfig: &config,
-					CreatedAt: time.Now(), CorrelationID: uuid.NewString(),
-				}
-				for _, policy := range policies[uid] {
-					if !slices.ContainsFunc(policy.addresses, func(ip netip.Addr) bool { return published[uid].Has(ip.String()) }) {
-						continue
-					}
-					for _, port := range policy.ports {
-						if !slices.Contains(op.RetainedBackendPorts, port) {
-							op.RetainedBackendPorts = append(op.RetainedBackendPorts, port)
-						}
-					}
-				}
-				dt.pendingServiceOps[uid] = op
-				dt.mayHaveNICPolicies = dt.mayHaveNICPolicies || nsgPolicyEnabled(inbound)
-				dt.markServiceNICPoliciesDirtyLocked(uid)
+				err = dt.recoverServingInboundLocked(uid, service, loadBalancers[uid], policies[uid], published[uid])
 				dt.mu.Unlock()
+				if err != nil {
+					dt.logger.Error(err, "Could not recover the existing serving configuration", "serviceUID", uid)
+				}
 				continue
 			}
 			if inbound == nil {

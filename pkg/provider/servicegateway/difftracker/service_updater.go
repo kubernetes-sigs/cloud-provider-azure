@@ -20,8 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +36,8 @@ import (
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
 
 // ServiceUpdater processes service creation/deletion in parallel
@@ -47,6 +51,8 @@ type ServiceUpdater struct {
 	semaphore   chan struct{}   // Limits concurrent operations to 10
 	mu          sync.Mutex      // Protects activeOperations
 	activeOps   map[string]bool // Tracks which services are being processed
+	// Only in-flight attachments occupy a slot, keyed by the normalized ARM ID.
+	publicIPClaims sync.Map
 	// retryTimers holds the pending re-dispatch timer per service. A parked or backed-off operation
 	// has no external driver, so it self-arms with time.AfterFunc; those timers are not tracked by wg
 	// nor bound to ctx, so they must be stopped explicitly or they keep the whole DiffTracker
@@ -308,6 +314,9 @@ func (s *ServiceUpdater) processBatch() {
 				continue
 			}
 			opState.State = StateCreationInProgress
+			if opState.Config.IsInbound {
+				opState.frontendAttempt++
+			}
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config
 			opState.InFlightConfig = &configSnapshot
@@ -516,32 +525,13 @@ func (s *ServiceUpdater) createInboundService(serviceName string, config *Inboun
 		return
 	}
 
-	// Step 2: Create Public IP and capture the response to get the allocated IP address
-	pipResponse, err := s.diffTracker.createOrUpdateManagedPublicIP(ctx, pipResource)
+	binding, err := s.applyInboundFrontend(ctx, serviceName, svc.Namespace+"/"+svc.Name, config, pipResource, &lbResource, svc)
 	if err != nil {
-		httpStatus, errCode := extractAzureErrorInfo(err)
-		s.logger.V(4).Info("Could not create Public IP for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-		s.onComplete(serviceName, false, fmt.Errorf("failed to create Public IP: %w", err))
+		recordWarningEvent(s.diffTracker, svc, err)
+		s.onComplete(serviceName, false, fmt.Errorf("failed to configure inbound frontend: %w", err))
 		return
 	}
-	pipName := PublicIPName(serviceName)
-	s.logger.V(5).Info("Created Public IP for inbound service", "serviceUID", serviceName, "publicIP", pipName)
-
-	// Extract IP address from PIP response
-	var pipIPAddress string
-	if pipResponse != nil && pipResponse.Properties != nil && pipResponse.Properties.IPAddress != nil {
-		pipIPAddress = *pipResponse.Properties.IPAddress
-		s.logger.V(5).Info("Received Public IP address", "publicIP", pipName, "publicIPAddress", pipIPAddress)
-	}
-
-	// Step 3: Create LoadBalancer
-	if err := s.diffTracker.createOrUpdateLB(ctx, lbResource); err != nil {
-		httpStatus, errCode := extractAzureErrorInfo(err)
-		s.logger.V(4).Info("Could not create LoadBalancer for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-		// Don't delete PIP here - retry will use existing PIP
-		s.onComplete(serviceName, false, fmt.Errorf("failed to create LoadBalancer: %w", err))
-		return
-	}
+	pipIPAddress := binding.address
 	lbRulesCount := 0
 	if lbResource.Properties != nil && lbResource.Properties.LoadBalancingRules != nil {
 		lbRulesCount = len(lbResource.Properties.LoadBalancingRules)
@@ -560,7 +550,7 @@ func (s *ServiceUpdater) createInboundService(serviceName string, config *Inboun
 
 	// The LoadBalancer is live from here: Azure holds the PIP and LB, and NRP holds the registration.
 	// Record that before the status write below, which touches only Kubernetes. Leaving it until
-	// after would let a failed status patch demote a provisioned service back to StateNotStarted with
+	// after would let a failed status update demote a provisioned service back to StateNotStarted with
 	// no LoadBalancer tracked, and isServiceReadyToSync then withholds its endpoints - a public IP
 	// serving nothing until the patch eventually succeeds.
 	s.diffTracker.UpdateNRPLoadBalancers(SyncServicesReturnType{
@@ -594,26 +584,14 @@ func (s *ServiceUpdater) createInboundService(serviceName string, config *Inboun
 	s.logger.V(2).Info("Created inbound service", "serviceUID", serviceName, "correlationID", correlationID)
 }
 
-// updateInboundService re-PUTs the LoadBalancer for an existing inbound service to apply
-// configuration changes (e.g., port edits). It is idempotent: re-running with the same
-// config produces no Azure changes. PIP and ServiceGateway service registration are NOT
-// touched here because:
-//   - the PIP allocation is independent of LB rules
-//   - the SGW Service entry references the LB backend pool (whose ID is stable across
-//     port edits), so the SGW state does not need to be re-pushed for port-only changes.
-//
-// If, in the future, port changes need to surface to NRP (e.g., for backend-port routing
-// metadata in the SGW Service DTO), call updateNRPSGWServices here as well.
+// The SGW registration references the same backend pool across port and metadata changes.
 func (s *ServiceUpdater) updateInboundService(serviceName string, config *InboundConfig, correlationID string) {
 	s.logger.V(5).Info("Started updating inbound service", "serviceUID", serviceName, "correlationID", correlationID)
 
 	ctx, cancel := context.WithTimeout(s.ctx, getNRPOperationTimeout())
 	defer cancel()
 
-	// Rebuild the LB ARM model from the new config. We discard the PIP and DTO portions
-	// because we are doing a port-only/spec update; the underlying PIP is unchanged and
-	// the SGW service registration (which references the backend pool by ID) is stable.
-	_, lbResource, _, err := buildInboundServiceResources(serviceName, config, s.diffTracker.config)
+	pipResource, lbResource, _, err := buildInboundServiceResources(serviceName, config, s.diffTracker.config)
 	if err != nil {
 		s.logger.V(4).Info("Could not build inbound service resources for update", "serviceUID", serviceName, "correlationID", correlationID, "err", err)
 		// Building resources only fails on deterministic, spec-driven validation errors
@@ -624,11 +602,26 @@ func (s *ServiceUpdater) updateInboundService(serviceName string, config *Inboun
 		return
 	}
 
-	if err := s.diffTracker.createOrUpdateLB(ctx, lbResource); err != nil {
-		httpStatus, errCode := extractAzureErrorInfo(err)
-		s.logger.V(4).Info("Could not update LoadBalancer for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-		s.onComplete(serviceName, false, fmt.Errorf("failed to update LoadBalancer: %w", err))
+	owner, metadataOnly, recoverStatus, previous := s.inboundUpdateInfo(serviceName, config)
+	if metadataOnly {
+		if config.requestsPublicIPChanges() {
+			var pip *armnetwork.PublicIPAddress
+			pip, err = s.reconcileInboundPublicIP(ctx, pipResource, config, owner, previous, true)
+			s.diffTracker.refreshIPTags(serviceName, previous, pip)
+		}
+		s.onComplete(serviceName, err == nil, err)
 		return
+	}
+	binding, err := s.applyInboundFrontend(ctx, serviceName, owner, config, pipResource, &lbResource, nil)
+	if err != nil {
+		s.onComplete(serviceName, false, fmt.Errorf("failed to update inbound frontend: %w", err))
+		return
+	}
+	if recoverStatus && binding.address != "" {
+		if err := s.diffTracker.updateServiceLoadBalancerStatus(ctx, serviceName, binding.address); err != nil {
+			s.onComplete(serviceName, false, fmt.Errorf("restoring load balancer status: %w", err))
+			return
+		}
 	}
 	lbRulesCount := 0
 	if lbResource.Properties != nil && lbResource.Properties.LoadBalancingRules != nil {
@@ -638,6 +631,523 @@ func (s *ServiceUpdater) updateInboundService(serviceName string, config *Inboun
 
 	s.onComplete(serviceName, true, nil)
 	s.logger.V(2).Info("Updated inbound service", "serviceUID", serviceName, "correlationID", correlationID)
+}
+
+func (s *ServiceUpdater) inboundUpdateInfo(serviceName string, config *InboundConfig) (owner string, metadataOnly, recoverStatus bool, binding *publicIPBinding) {
+	dt := s.diffTracker
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	op := dt.pendingServiceOps[serviceName]
+	if op == nil {
+		return "", false, false, nil
+	}
+	if op.Config.Namespace != "" && op.Config.Name != "" {
+		owner = op.Config.Namespace + "/" + op.Config.Name
+	}
+	recoverStatus = op.LastAppliedConfig == nil && op.publicIP != nil && dt.NRPResources.LoadBalancers.Has(serviceName)
+	return owner, dt.metadataOnlyUpdateLocked(serviceName, op, config), recoverStatus, op.publicIP
+}
+
+func (dt *DiffTracker) metadataOnlyUpdateLocked(serviceName string, op *ServiceOperationState, config *InboundConfig) bool {
+	last := op.LastAppliedConfig
+	// A pending attachment or an ambiguous LB write still needs reconciliation after a revert.
+	return (op.publicIP == nil || op.publicIP.pendingAddress == "") && len(op.RetainedBackendPorts) == 0 &&
+		last != nil && last.InboundConfig != nil && config != nil &&
+		config.sameLoadBalancer(last.InboundConfig) && (op.publicIP != nil && op.publicIP.managed(serviceName, dt.config) ||
+		!config.selectsPublicIP() && !last.InboundConfig.selectsPublicIP())
+}
+
+// An uncertain IP read or write invalidates only the tags, not the serving allocation.
+func (dt *DiffTracker) refreshIPTags(name string, previous *publicIPBinding, pip *armnetwork.PublicIPAddress) {
+	if previous == nil || !previous.managed(name, dt.config) {
+		return
+	}
+	updated := *previous
+	updated.ipTags = nil
+	if pip != nil {
+		updated.ipTags = ipTagMap(pip.Properties.IPTags)
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if op := dt.pendingServiceOps[name]; op != nil && op.publicIP == previous {
+		op.publicIP = &updated
+	}
+}
+
+func (s *ServiceUpdater) selectedPublicIPID(ctx context.Context, config *InboundConfig) (*arm.ResourceID, error) {
+	dt := s.diffTracker
+	group := config.PIPResourceGroup
+	if group == "" {
+		group = dt.config.ResourceGroup
+	}
+	name := config.PIPName
+	if name == "" {
+		pips, err := dt.networkClientFactory.GetPublicIPAddressClient().List(ctx, group)
+		if err != nil {
+			return nil, fmt.Errorf("listing Public IPs in %q: %w", group, err)
+		}
+		for _, pip := range pips {
+			if pip == nil || pip.Properties == nil || canonicalIP(derefString(pip.Properties.IPAddress)) != config.LoadBalancerIP {
+				continue
+			}
+			if name != "" || !publicIPNameRE.MatchString(derefString(pip.Name)) ||
+				!strings.EqualFold(derefString(pip.ID), publicIPAddressID(dt.config.networkResourceSubscriptionID(), group, *pip.Name)) {
+				return nil, fmt.Errorf("cannot identify a unique Public IP for %q in %q", config.LoadBalancerIP, group)
+			}
+			name = *pip.Name
+		}
+		if name == "" {
+			return nil, &InboundConfigValidationError{Reason: "PublicIPNotFound",
+				Message: fmt.Sprintf("no Public IP with address %s exists in resource group %s", config.LoadBalancerIP, group)}
+		}
+	}
+	return arm.ParseResourceID(publicIPAddressID(dt.config.networkResourceSubscriptionID(), group, name))
+}
+
+func (s *ServiceUpdater) applyInboundFrontend(ctx context.Context, name, owner string, config *InboundConfig, desired armnetwork.PublicIPAddress,
+	lb *armnetwork.LoadBalancer, creating *v1.Service) (*publicIPBinding, error) {
+	dt := s.diffTracker
+	create := creating != nil
+	dt.mu.Lock()
+	op := dt.pendingServiceOps[name]
+	registered := dt.NRPResources.LoadBalancers.Has(name)
+	retrying := op != nil && op.frontendAttempt > 1 || create && hasServiceGatewayFinalizer(creating)
+	var previous *publicIPBinding
+	if op != nil {
+		previous = op.publicIP
+	}
+	dt.mu.Unlock()
+	frontend, err := dt.readInboundFrontend(ctx, name, previous)
+	if err != nil {
+		return nil, err
+	}
+	repair := frontend != nil && frontend.repair
+	if repair && (previous == nil || config == nil || !create && !registered) {
+		return nil, fmt.Errorf("no verified allocation to repair load balancer %q", name)
+	}
+	if frontend == nil && (!create || registered || previous != nil && previous.address != "") {
+		return nil, fmt.Errorf("missing load balancer for an existing allocation on %q", name)
+	}
+	var id *arm.ResourceID
+	if frontend != nil {
+		id, lb.Etag = frontend.ip, frontend.etag
+	} else if config.selectsPublicIP() {
+		id, err = s.selectedPublicIPID(ctx, config)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	binding := &publicIPBinding{id: derefString(desired.ID)}
+	if id != nil {
+		binding.id = id.String()
+	}
+	if previous != nil && !strings.EqualFold(previous.id, binding.id) {
+		return nil, fmt.Errorf("load balancer %q changed its frontend; retry after restoring the allocated Public IP", name)
+	}
+	var current *armnetwork.PublicIPAddress
+	var tagTarget *publicIPBinding
+	// On early return, retain the last verified IP observation even if the LB write failed.
+	defer func() {
+		dt.refreshIPTags(name, tagTarget, current)
+	}()
+	if repair || config.selectsPublicIP() || !binding.managed(name, dt.config) {
+		key := strings.ToLower(binding.id)
+		if _, busy := s.publicIPClaims.LoadOrStore(key, struct{}{}); busy {
+			return nil, &InboundConfigValidationError{Reason: "SharedPublicIPNotSupported",
+				Message: fmt.Sprintf("another Service is attaching Public IP %q", binding.id)}
+		}
+		defer s.publicIPClaims.Delete(key)
+		tagTarget = previous
+		pip, err := dt.getInboundPublicIP(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		binding, err = observedPublicIP(name, owner, id, pip, dt.config, frontend.attached(pip))
+		if err != nil {
+			return nil, err
+		}
+		if previous != nil && !previous.matchesAllocation(binding) {
+			return nil, fmt.Errorf("public IP %q no longer matches the confirmed allocation", binding.id)
+		}
+		current = pip
+		if err = binding.validate(name, config, dt.config); err != nil {
+			return nil, newTerminalError(err)
+		}
+		if err = dt.checkServiceForAttachment(ctx, name, config, binding, frontend); err != nil {
+			return nil, err
+		}
+		if frontend == nil && retrying && !binding.managed(name, dt.config) {
+			// A timed-out IP write can finish after admission observed a 404.
+			allocated, err := dt.readDetachedDefault(ctx, name, owner, true)
+			if err != nil {
+				return nil, err
+			}
+			if allocated != nil {
+				return nil, allocated.replacementError()
+			}
+		}
+	}
+	if err = s.checkInboundIntent(name, config, op, repair); err != nil {
+		return nil, err
+	}
+	if binding.managed(name, dt.config) && (create && !repair && !config.selectsPublicIP() || config.requestsPublicIPChanges()) {
+		var pip *armnetwork.PublicIPAddress
+		if repair {
+			pip, err = dt.updateManagedInboundPublicIP(ctx, current, desired.Tags, config, owner, false)
+		} else {
+			expected := previous
+			if config.selectsPublicIP() {
+				expected = binding
+			}
+			pip, err = s.reconcileInboundPublicIP(ctx, desired, config, owner, expected, frontend != nil)
+		}
+		recheckRepair := repair && pip != current
+		tagTarget, current = previous, pip
+		if err != nil {
+			return nil, err
+		}
+		binding.address = canonicalIP(derefString(pip.Properties.IPAddress))
+		binding.ipTags = ipTagMap(pip.Properties.IPTags)
+		binding.prefixID = observedPrefixID(pip.Properties.PublicIPPrefix)
+		if recheckRepair {
+			if err = dt.checkServiceForAttachment(ctx, name, config, binding, frontend); err != nil {
+				return nil, err
+			}
+			if err = s.checkInboundIntent(name, config, op, repair); err != nil {
+				return nil, err
+			}
+		}
+	} else if previous != nil && binding.allocatedAddress() == "" {
+		binding = previous
+	}
+	if (frontend == nil || repair) && op != nil {
+		pending := binding.pending()
+		if repair {
+			pending.address = previous.address
+		}
+		dt.mu.Lock()
+		if op == dt.pendingServiceOps[name] {
+			op.publicIP = pending
+		}
+		dt.mu.Unlock()
+		previous = pending
+	}
+	lb.Properties.FrontendIPConfigurations[0].Properties.PublicIPAddress.ID = to.Ptr(binding.id)
+	result, err := dt.createOrUpdateLB(ctx, *lb)
+	if err != nil {
+		return nil, err
+	}
+	confirmed, err := servingInboundFrontend(name, result, dt.config)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(derefString(result.Name), name) || !strings.EqualFold(confirmed.String(), binding.id) {
+		return nil, fmt.Errorf("load balancer %q did not confirm the requested frontend", name)
+	}
+	if err := confirmInboundRules(name, result, config); err != nil {
+		return nil, err
+	}
+	if repair || config.selectsPublicIP() {
+		tagTarget, current = previous, nil
+		pip, err := dt.getInboundPublicIP(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		binding, err = dt.confirmInboundPublicIP(name, owner, id, pip, binding, true, desired.Tags, config)
+		if err != nil {
+			return nil, err
+		}
+		current = pip
+		if repair {
+			if err = dt.checkServiceForAttachment(ctx, name, config, binding, frontend); err != nil {
+				return nil, err
+			}
+			if err = s.checkInboundIntent(name, config, op, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	dt.mu.Lock()
+	if op != nil && op == dt.pendingServiceOps[name] {
+		op.publicIP = binding
+	}
+	dt.mu.Unlock()
+	tagTarget = nil
+	return binding, nil
+}
+
+func (dt *DiffTracker) confirmInboundPublicIP(name, owner string, id *arm.ResourceID, pip *armnetwork.PublicIPAddress,
+	expected *publicIPBinding, attached bool, tags map[string]*string, config *InboundConfig) (*publicIPBinding, error) {
+	confirmed, err := observedPublicIP(name, owner, id, pip, dt.config, attached)
+	if err != nil {
+		return nil, err
+	}
+	if !expected.matchesAllocation(confirmed) || !matchesIPFamily(config, confirmed.address) {
+		return nil, fmt.Errorf("public IP %q did not confirm the requested allocation", expected.id)
+	}
+	if confirmed.managed(name, dt.config) {
+		// Only compare requested tags, not unrelated tags copied from the previous IP.
+		if _, changed, err := updateInboundPublicIP(pip, tags, config, false); err != nil || changed {
+			return nil, fmt.Errorf("public IP %q did not confirm the requested metadata", expected.id)
+		}
+	}
+	return confirmed, nil
+}
+
+// The Service may have changed owners or requested a different IP during an Azure call.
+func (dt *DiffTracker) checkServiceForAttachment(ctx context.Context, name string, config *InboundConfig,
+	binding *publicIPBinding, frontend *inboundFrontend) error {
+	live, err := dt.getServiceBySGWNameUncached(ctx, name)
+	if err != nil {
+		return fmt.Errorf("checking Service before Public IP attachment: %w", err)
+	}
+	if serviceNeedsFinalizerRecovery(live) {
+		return fmt.Errorf("service %q is no longer a ServiceGateway LoadBalancer", name)
+	}
+	if frontend != nil && !frontend.repair {
+		return nil
+	}
+	requested, err := AdmitInboundService(live)
+	if err != nil || requested == nil || binding.validate(name, requested, dt.config) != nil {
+		return fmt.Errorf("public IP selection for %q changed during lookup; retry", name)
+	}
+	if frontend != nil {
+		if !requested.sameSettings(config) || !nsgPoliciesEqual(requested, config) {
+			return fmt.Errorf("service %q changed before load balancer repair", name)
+		}
+		return binding.checkRepairService(name, live)
+	}
+	return nil
+}
+
+func (s *ServiceUpdater) checkInboundIntent(name string, config *InboundConfig, op *ServiceOperationState, repair bool) error {
+	dt := s.diffTracker
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if current := dt.pendingServiceOps[name]; current != op || current != nil &&
+		(current.State == StateDeletionPending || current.State == StateDeletionInProgress ||
+			current.InFlightConfig != nil && current.Config.InboundConfig.changesPublicIPAllocation(config)) {
+		return fmt.Errorf("inbound operation for %q was superseded", name)
+	}
+	if repair && (op.InFlightConfig == nil || !op.Config.InboundConfig.Equals(config) ||
+		!nsgPoliciesEqual(op.Config.InboundConfig, config) || !dt.readyForLBUpdateLocked(name)) {
+		return fmt.Errorf("load balancer %q repair target is no longer prepared", name)
+	}
+	return nil
+}
+
+func (s *ServiceUpdater) reconcileInboundPublicIP(ctx context.Context, desired armnetwork.PublicIPAddress, config *InboundConfig,
+	owner string, expected *publicIPBinding, attached bool) (*armnetwork.PublicIPAddress, error) {
+	dt := s.diffTracker
+	name := derefString(desired.Name)
+	current, err := dt.managedPublicIPForWrite(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	create := !attached && !config.selectsPublicIP()
+	if current == nil {
+		if !create {
+			return nil, fmt.Errorf("public IP %q not found for update", name)
+		}
+		if prefix := desired.Properties.PublicIPPrefix; prefix != nil {
+			if err := s.checkPublicIPPrefix(ctx, derefString(prefix.ID), *desired.Properties.PublicIPAddressVersion); err != nil {
+				return nil, err
+			}
+		}
+		dt.setInboundOwnerTags(desired.Tags, owner)
+		return dt.putInboundPublicIP(ctx, desired, desired.Tags, config, owner)
+	}
+	if owner == "" {
+		return nil, fmt.Errorf("cannot verify the Service owner of public IP %q", name)
+	}
+	serviceName, _ := identityFromPublicIPName(name)
+	retryFailed := create && current.Properties != nil && current.Properties.ProvisioningState != nil &&
+		*current.Properties.ProvisioningState == armnetwork.ProvisioningStateFailed
+	var observed *publicIPBinding
+	if retryFailed {
+		observed, err = detachedPublicIPBinding(serviceName, owner, current, dt.config, false)
+	} else {
+		id, parseErr := arm.ParseResourceID(derefString(desired.ID))
+		if parseErr != nil {
+			return nil, fmt.Errorf("checking managed Public IP %q: %w", name, parseErr)
+		}
+		observed, err = observedPublicIP(serviceName, owner, id, current, dt.config, attached)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if expected != nil && !expected.matchesAllocation(observed) || observed.prefixID != nil && *observed.prefixID == "" ||
+		observed.allocatedAddress() != "" && !matchesIPFamily(config, observed.allocatedAddress()) {
+		return nil, fmt.Errorf("public IP %q does not match the expected allocation", name)
+	}
+	return dt.updateManagedInboundPublicIP(ctx, current, desired.Tags, config, owner, retryFailed)
+}
+
+func (dt *DiffTracker) setInboundOwnerTags(tags map[string]*string, owner string) {
+	if owner != "" {
+		tags[consts.ServiceTagKey] = to.Ptr(owner)
+	}
+	if dt.config.ClusterName != "" {
+		tags[consts.ClusterNameKey] = to.Ptr(dt.config.ClusterName)
+	}
+}
+
+func (dt *DiffTracker) updateManagedInboundPublicIP(ctx context.Context, current *armnetwork.PublicIPAddress,
+	tags map[string]*string, config *InboundConfig, owner string, retryFailed bool) (*armnetwork.PublicIPAddress, error) {
+	dt.setInboundOwnerTags(tags, owner)
+	updated, changed, err := updateInboundPublicIP(current, tags, config, dt.config.EnableIPTagMutationForExistingPublicIP)
+	if err != nil {
+		return nil, err
+	}
+	if !changed && !retryFailed {
+		return current, nil
+	}
+	version, err := resourceETag(fmt.Sprintf("Public IP %q", derefString(current.Name)), current.Etag)
+	if err != nil {
+		return nil, err
+	}
+	// azclient derives If-Match from the PUT body. A context header would also condition the polling GETs.
+	updated.Etag = to.Ptr(version)
+	return dt.putInboundPublicIP(ctx, updated, tags, config, owner)
+}
+
+func (dt *DiffTracker) putInboundPublicIP(ctx context.Context, request armnetwork.PublicIPAddress,
+	tags map[string]*string, config *InboundConfig, owner string) (*armnetwork.PublicIPAddress, error) {
+	name := derefString(request.Name)
+	id, err := arm.ParseResourceID(derefString(request.ID))
+	if err != nil {
+		return nil, fmt.Errorf("checking the Public IP write target for %q: %w", name, err)
+	}
+	serviceName, _ := identityFromPublicIPName(name)
+	expected := &publicIPBinding{
+		id:       id.String(),
+		address:  canonicalIP(derefString(request.Properties.IPAddress)),
+		prefixID: observedPrefixID(request.Properties.PublicIPPrefix),
+	}
+	attached := request.Properties.IPConfiguration != nil
+	pip, err := dt.putManagedPublicIP(ctx, name, request)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dt.confirmInboundPublicIP(serviceName, owner, id, pip, expected, attached, tags, config); err != nil {
+		return nil, fmt.Errorf("checking public IP %q after write: %w", name, err)
+	}
+	return pip, nil
+}
+
+func (s *ServiceUpdater) checkPublicIPPrefix(ctx context.Context, prefixID string, version armnetwork.IPVersion) error {
+	id, err := arm.ParseResourceID(prefixID)
+	if err != nil {
+		return newTerminalError(fmt.Errorf("invalid Public IP prefix %s: %w", prefixID, err))
+	}
+	if !strings.EqualFold(id.SubscriptionID, s.diffTracker.config.networkResourceSubscriptionID()) {
+		return newTerminalError(fmt.Errorf("public IP prefix %s is outside the network subscription", prefixID))
+	}
+	prefix, err := s.diffTracker.networkClientFactory.GetPublicIPPrefixClient().Get(ctx, id.ResourceGroupName, id.Name, nil)
+	if err != nil {
+		return fmt.Errorf("reading public IP prefix %s: %w", prefixID, err)
+	}
+	if prefix == nil || prefix.Properties == nil || prefix.Properties.ProvisioningState == nil ||
+		*prefix.Properties.ProvisioningState != armnetwork.ProvisioningStateSucceeded || prefix.Properties.PublicIPAddressVersion == nil ||
+		prefix.Location == nil || prefix.SKU == nil || prefix.SKU.Name == nil || !strings.EqualFold(derefString(prefix.ID), prefixID) {
+		return fmt.Errorf("public IP prefix %s is not ready or its identity could not be verified", prefixID)
+	}
+	if *prefix.SKU.Name != armnetwork.PublicIPPrefixSKUNameStandardV2 {
+		return newTerminalError(fmt.Errorf("public IP prefix %s has SKU %s; ServiceGateway needs StandardV2", prefixID, *prefix.SKU.Name))
+	}
+	if *prefix.Properties.PublicIPAddressVersion != version {
+		return newTerminalError(fmt.Errorf("public IP prefix %s is %s but the Service needs %s", prefixID, *prefix.Properties.PublicIPAddressVersion, version))
+	}
+	if !strings.EqualFold(strings.ReplaceAll(*prefix.Location, " ", ""), strings.ReplaceAll(s.diffTracker.config.Location, " ", "")) {
+		return newTerminalError(fmt.Errorf("public IP prefix %s is in %s but the cluster is in %s", prefixID, *prefix.Location, s.diffTracker.config.Location))
+	}
+	return nil
+}
+
+// Build a request from the observed version without modifying its maps or nested properties.
+func updateInboundPublicIP(current *armnetwork.PublicIPAddress, tags map[string]*string, config *InboundConfig, allowIPTagMutation bool) (armnetwork.PublicIPAddress, bool, error) {
+	pip := *current
+	properties := *current.Properties
+	pip.Properties = &properties
+	changed := false
+	if config != nil {
+		if config.PIPPrefixID != "" && (properties.PublicIPPrefix == nil || !strings.EqualFold(derefString(properties.PublicIPPrefix.ID), config.PIPPrefixID)) {
+			return pip, false, newTerminalError(errors.New("cannot change the Public IP prefix of an existing Service; revert the annotation or recreate the Service"))
+		}
+		if config.IPTags != nil {
+			existing := ipTagMap(properties.IPTags)
+			if existing == nil {
+				return pip, false, fmt.Errorf("public IP %q has incomplete IP tags", derefString(pip.Name))
+			}
+			update, err := checkIPTagChange(existing, config.IPTags, properties.PublicIPPrefix != nil, allowIPTagMutation)
+			if err != nil {
+				return pip, false, newTerminalError(err)
+			}
+			if update {
+				properties.IPTags = ipTagsFromMap(config.IPTags)
+				changed = true
+			}
+		}
+		if config.DNSLabel != nil {
+			dns := armnetwork.PublicIPAddressDNSSettings{}
+			if properties.DNSSettings != nil {
+				dns = *properties.DNSSettings
+			}
+			if !strings.EqualFold(derefString(dns.DomainNameLabel), *config.DNSLabel) {
+				properties.DNSSettings = nil
+				if *config.DNSLabel != "" {
+					dns.DomainNameLabel = to.Ptr(*config.DNSLabel)
+					properties.DNSSettings = &dns
+				}
+				changed = true
+			}
+		}
+	}
+	pip.Tags = maps.Clone(current.Tags)
+	for key, value := range tags {
+		for existing := range pip.Tags {
+			if strings.EqualFold(existing, key) {
+				key = existing
+				break
+			}
+		}
+		if old := pip.Tags[key]; old == nil || *old != *value {
+			pip.Tags[key] = value
+			changed = true
+		}
+	}
+	return pip, changed, nil
+}
+
+func onlyFirstPartyUsageChanged(current, desired map[string]string) bool {
+	for key, value := range current {
+		if !strings.EqualFold(key, "FirstPartyUsage") {
+			if v, ok := desired[key]; !ok || v != value {
+				return false
+			}
+		}
+	}
+	for key := range desired {
+		if _, ok := current[key]; !ok && !strings.EqualFold(key, "FirstPartyUsage") {
+			return false
+		}
+	}
+	return true
+}
+
+func ipTagMap(ipTags []*armnetwork.IPTag) map[string]string {
+	tags := make(map[string]string, len(ipTags))
+	for _, tag := range ipTags {
+		if tag == nil || tag.IPTagType == nil || tag.Tag == nil {
+			return nil
+		}
+		tags[*tag.IPTagType] = *tag.Tag
+	}
+	if len(tags) != len(ipTags) {
+		return nil
+	}
+	return tags
 }
 
 func (s *ServiceUpdater) createOutboundService(serviceName string, config *OutboundConfig, correlationID string, triggeringPodNS string, triggeringPodName string) {
@@ -782,6 +1292,99 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 	}
 }
 
+// Resolve a referenced address before removing the LB: after a restart the Service
+// annotations can already describe a different resource or be gone altogether.
+func (s *ServiceUpdater) inboundDeletionBinding(ctx context.Context, name string) (*publicIPBinding, error) {
+	dt := s.diffTracker
+	dt.mu.Lock()
+	op := dt.pendingServiceOps[name]
+	var previous *publicIPBinding
+	if op != nil {
+		previous = op.publicIP
+	}
+	dt.mu.Unlock()
+	binding := previous
+	// A pending allocation does not prove which frontend the LB write created.
+	if binding == nil || binding.pendingAddress != "" || binding.address == "" && binding.managed(name, dt.config) {
+		var err error
+		binding, err = dt.readInboundDeletionReference(ctx, name, previous)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if binding != nil && binding.address == "" && !binding.managed(name, dt.config) {
+		svc, err := dt.getServiceBySGWNameUncached(ctx, name)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("checking Service ingress for detached Public IP %q: %w", binding.id, err)
+		}
+		if err == nil && slices.ContainsFunc(svc.Status.LoadBalancer.Ingress, func(i v1.LoadBalancerIngress) bool { return i.IP != "" }) {
+			return nil, fmt.Errorf("cannot verify which ingress to withdraw for detached Public IP %q", binding.id)
+		}
+	}
+	// A timed-out LB delete can still complete in Azure. A retry must not
+	// mistake the missing frontend for a Service using the generated IP.
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if op == nil || dt.pendingServiceOps[name] != op || op.State != StateDeletionInProgress || op.publicIP != previous {
+		return nil, fmt.Errorf("service %q changed while reading its frontend for deletion", name)
+	}
+	op.publicIP = binding
+	return binding, nil
+}
+
+func (s *ServiceUpdater) deleteManagedInboundPublicIP(ctx context.Context, serviceName string, binding *publicIPBinding) error {
+	dt := s.diffTracker
+	dt.mu.Lock()
+	op := dt.pendingServiceOps[serviceName]
+	if op == nil || op.State != StateDeletionInProgress || op.publicIP != binding {
+		dt.mu.Unlock()
+		return fmt.Errorf("service %q changed before Public IP cleanup", serviceName)
+	}
+	namespace, name := op.Config.Namespace, op.Config.Name
+	dt.mu.Unlock()
+	owner := ""
+	if namespace != "" && name != "" {
+		owner = namespace + "/" + name
+	}
+	pipName := PublicIPName(serviceName)
+	pip, err := dt.getOwnedPublicIP(ctx, pipName, owner)
+	if err != nil {
+		return fmt.Errorf("failed to get Public IP: %w", err)
+	}
+	if pip == nil {
+		return nil
+	}
+	deleteCtx, err := withResourceETag(ctx, fmt.Sprintf("Public IP %q", pipName), pip.Etag)
+	if err != nil {
+		return fmt.Errorf("failed to delete Public IP: %w", err)
+	}
+	var ip, confirmedIP string
+	if pip.Properties != nil {
+		ip = derefString(pip.Properties.IPAddress)
+	}
+	if binding != nil {
+		confirmedIP = binding.address
+	}
+	advertised, err := dt.removeServiceLoadBalancerIngressIP(ctx, serviceName, ip, confirmedIP)
+	if err != nil {
+		// Preserve a newly matched ingress across retries, but still recheck the LB.
+		if advertised != "" && advertised != confirmedIP {
+			dt.mu.Lock()
+			if dt.pendingServiceOps[serviceName] == op && op.State == StateDeletionInProgress && op.publicIP == binding {
+				op.publicIP = &publicIPBinding{
+					id: managedPublicIPID(pipName, dt.config), address: advertised, pendingAddress: advertised,
+				}
+			}
+			dt.mu.Unlock()
+		}
+		return fmt.Errorf("failed to withdraw Public IP address from service status: %w", err)
+	}
+	if err := dt.deletePublicIP(deleteCtx, dt.config.ResourceGroup, pipName); err != nil {
+		return fmt.Errorf("failed to delete Public IP: %w", err)
+	}
+	return nil
+}
+
 // deleteInboundService deletes LoadBalancer resources
 func (s *ServiceUpdater) deleteInboundService(serviceName string, correlationID string) {
 	s.logger.V(5).Info("Started deleting inbound service", "serviceUID", serviceName, "correlationID", correlationID)
@@ -789,6 +1392,20 @@ func (s *ServiceUpdater) deleteInboundService(serviceName string, correlationID 
 	ctx, cancel := context.WithTimeout(s.ctx, getNRPOperationTimeout())
 	defer cancel()
 	var lastErr error
+
+	binding, err := s.inboundDeletionBinding(ctx, serviceName)
+	if err != nil {
+		s.onComplete(serviceName, false, fmt.Errorf("reading the inbound frontend before deletion: %w", err))
+		return
+	}
+	referenced := binding != nil && !binding.managed(serviceName, s.diffTracker.config)
+	if referenced {
+		// Keep the LB as the durable source of the address until withdrawal succeeds.
+		if _, err := s.diffTracker.removeServiceLoadBalancerIngressIP(ctx, serviceName, binding.address, ""); err != nil {
+			s.onComplete(serviceName, false, fmt.Errorf("withdrawing referenced Public IP: %w", err))
+			return
+		}
+	}
 
 	// Step 1: Remove backend pool references from ServiceGateway
 	// This should be done before deleting the LoadBalancer to properly clean up references
@@ -839,31 +1456,9 @@ func (s *ServiceUpdater) deleteInboundService(serviceName string, correlationID 
 		s.logger.V(5).Info("Unregistered inbound service from ServiceGateway", "serviceUID", serviceName)
 	}
 
-	// Step 4: Withdraw the owned Public IP's address before conditionally deleting that version.
-	// A failed withdrawal keeps the Public IP so the retry can still read its address.
-	_, pipName, _ := buildInboundResourceNames(serviceName)
-	pip, err := s.diffTracker.getOwnedPublicIP(ctx, pipName)
-	if err != nil {
-		httpStatus, errCode := extractAzureErrorInfo(err)
-		s.logger.V(4).Info("Could not get Public IP for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "publicIP", pipName, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-		lastErr = fmt.Errorf("failed to get Public IP: %w", err)
-	} else if pip != nil {
-		pipAddress := ""
-		if pip.Properties != nil {
-			pipAddress = derefString(pip.Properties.IPAddress)
-		}
-		deleteCtx, err := withResourceETag(ctx, fmt.Sprintf("Public IP %q", pipName), pip.Etag)
-		if err != nil {
-			lastErr = fmt.Errorf("failed to delete Public IP: %w", err)
-		} else if err = s.diffTracker.removeServiceLoadBalancerIngressIP(ctx, serviceName, pipAddress); err != nil {
-			s.logger.V(4).Info("Could not withdraw Public IP address from service status", "serviceUID", serviceName, "correlationID", correlationID, "publicIP", pipName, "publicIPAddress", pipAddress, "err", err)
-			lastErr = fmt.Errorf("failed to withdraw Public IP address from service status: %w", err)
-		} else if err = s.diffTracker.deletePublicIP(deleteCtx, s.diffTracker.config.ResourceGroup, pipName); err != nil {
-			httpStatus, errCode := extractAzureErrorInfo(err)
-			s.logger.V(4).Info("Could not delete Public IP for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "publicIP", pipName, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-			lastErr = fmt.Errorf("failed to delete Public IP: %w", err)
-		} else {
-			s.logger.V(5).Info("Deleted Public IP for inbound service", "serviceUID", serviceName, "correlationID", correlationID, "publicIP", pipName)
+	if !referenced {
+		if err := s.deleteManagedInboundPublicIP(ctx, serviceName, binding); err != nil {
+			lastErr = err
 		}
 	}
 

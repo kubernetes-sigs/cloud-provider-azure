@@ -357,7 +357,7 @@ func TestGetOwnedPublicIP_Mock(t *testing.T) {
 			mockPIP.EXPECT().Get(gomock.Any(), "rg", "svc-lb-pip", nil).Return(tc.pip, tc.err)
 
 			dt := &DiffTracker{networkClientFactory: mockFactory, config: testConfig()}
-			got, err := dt.getOwnedPublicIP(context.Background(), "svc-lb-pip")
+			got, err := dt.getOwnedPublicIP(context.Background(), "svc-lb-pip", "")
 			if tc.wantErr {
 				assert.Error(t, err)
 				return
@@ -395,7 +395,8 @@ func TestCreateOrUpdateLB_Mock(t *testing.T) {
 			})
 
 		dt := &DiffTracker{networkClientFactory: mockFactory, config: testConfig()}
-		assert.NoError(t, dt.createOrUpdateLB(context.Background(), lb))
+		_, err := dt.createOrUpdateLB(context.Background(), lb)
+		assert.NoError(t, err)
 		assert.Equal(t, lb, sent, "the Load Balancer sent to Azure must be the one the caller built")
 	})
 
@@ -408,12 +409,14 @@ func TestCreateOrUpdateLB_Mock(t *testing.T) {
 		mockLB.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "svc-lb", gomock.Any()).Return(nil, errors.New("boom"))
 
 		dt := &DiffTracker{networkClientFactory: mockFactory, config: testConfig()}
-		assert.Error(t, dt.createOrUpdateLB(context.Background(), lb))
+		_, err := dt.createOrUpdateLB(context.Background(), lb)
+		assert.Error(t, err)
 	})
 
 	t.Run("empty name", func(t *testing.T) {
 		dt := &DiffTracker{config: testConfig()}
-		assert.Error(t, dt.createOrUpdateLB(context.Background(), armnetwork.LoadBalancer{}))
+		_, err := dt.createOrUpdateLB(context.Background(), armnetwork.LoadBalancer{})
+		assert.Error(t, err)
 	})
 }
 
@@ -752,7 +755,7 @@ func TestBuildNRPState_FailsOnPublicIPListError(t *testing.T) {
 	mockNAT.EXPECT().List(gomock.Any(), "rg").Return(nil, nil)
 	mockPIP.EXPECT().List(gomock.Any(), "rg").Return(nil, errors.New("transient ARM list failure"))
 
-	_, _, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
+	_, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
 	assert.Error(t, err, "a Public IP List failure must fail init so recovery is retried, not silently skipped")
 }
 
@@ -898,7 +901,7 @@ func TestBuildNRPState_RecordsUnmanagedNATGateways(t *testing.T) {
 	mockNAT.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.NatGateway{{Name: ptr.To("byo-nat"), Properties: &armnetwork.NatGatewayPropertiesFormat{}}}, nil)
 	mockPIP.EXPECT().List(gomock.Any(), "rg").Return(nil, nil)
 
-	nrp, _, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
+	nrp, _, _, _, err := buildNRPState(context.Background(), testConfig(), mockFactory)
 	if assert.NoError(t, err) && assert.NotNil(t, nrp.UnmanagedNATGateways) {
 		assert.ElementsMatch(t, []string{"default-natgw", "dflt", "byo-nat"}, nrp.UnmanagedNATGateways.UnsortedList())
 		assert.Empty(t, nrp.OutboundNATGatewayIDs["byo-natgw"], "nothing names the NAT Gateway of an interrupted unlink")

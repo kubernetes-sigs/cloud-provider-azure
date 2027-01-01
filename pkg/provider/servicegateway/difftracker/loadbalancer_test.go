@@ -159,11 +159,17 @@ func TestLoadBalancerEnsureEchoesExistingStatus(t *testing.T) {
 // specific reason (which part of the spec is unsupported) never reaches the user.
 func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 	tests := []struct {
-		name    string
-		mutate  func(*v1.Service)
-		reason  string
-		message string
+		name   string
+		mutate func(*v1.Service)
+		reason string
 	}{
+		{
+			name: "frontend port exceeds Azure limit",
+			mutate: func(svc *v1.Service) {
+				svc.Spec.Ports[0].Port = 65535
+			},
+			reason: "InvalidFrontendPort",
+		},
 		{
 			name: "named targetPort",
 			mutate: func(svc *v1.Service) {
@@ -179,6 +185,58 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 				}
 			},
 			reason: "UnsupportedInternalLoadBalancer",
+		},
+		{
+			name: "source ranges",
+			mutate: func(svc *v1.Service) {
+				svc.Spec.LoadBalancerSourceRanges = []string{"203.0.113.0/24"}
+			},
+			reason: "UnsupportedAccessRestriction",
+		},
+		{
+			name: "private link service",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{consts.ServiceAnnotationPLSCreation: consts.TrueAnnotationValue}
+			},
+			reason: "UnsupportedPrivateLinkService",
+		},
+		{
+			name: "load balancer health probes",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{
+					consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol): "http",
+					consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath:                        "/healthz",
+				}
+			},
+			reason: "UnsupportedHealthProbe",
+		},
+		{
+			name: "invalid load balancer IP",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{consts.ServiceAnnotationLoadBalancerIPDualStack[false]: "not-an-ip"}
+			},
+			reason: "InvalidLoadBalancerIP",
+		},
+		{
+			name: "only ineffective annotations appear in sorted order",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{
+					consts.BuildAnnotationKeyForPort(8080, consts.PortAnnotationNoLBRule): "false",
+					consts.ServiceAnnotationLoadBalancerMode:                              "auto",
+					consts.ServiceAnnotationDisableLoadBalancerFloatingIP:                 "true",
+					consts.ServiceAnnotationAllowedIPRanges:                               "20.0.0.0/8",
+					consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule):   "False",
+					"example.com/azure-annotation":                                        "ignored",
+				}
+			},
+			reason: "UnsupportedAnnotations",
+		},
+		{
+			name: "reserved public IP tag",
+			mutate: func(svc *v1.Service) {
+				svc.Annotations = map[string]string{consts.ServiceAnnotationAzurePIPTags: "team=a,K8S-Azure-CCM-Managed=false"}
+			},
+			reason: "InvalidPIPTags",
 		},
 	}
 
@@ -203,6 +261,22 @@ func TestLoadBalancerEmitsWarningEventForRejectedService(t *testing.T) {
 			case event := <-recorder.Events:
 				assert.Contains(t, event, v1.EventTypeWarning)
 				assert.Contains(t, event, tt.reason)
+				if tt.reason == "UnsupportedPrivateLinkService" {
+					assert.Contains(t, event, consts.ServiceAnnotationPLSCreation)
+				}
+				if tt.reason == "UnsupportedHealthProbe" {
+					assert.Contains(t, event, consts.ServiceAnnotationLoadBalancerHealthProbeRequestPath+", "+
+						consts.BuildHealthProbeAnnotationKeyForPort(80, consts.HealthProbeParamsProtocol))
+					assert.Contains(t, event, "readinessProbe")
+				}
+				if tt.reason == "UnsupportedAnnotations" {
+					assert.Contains(t, event, "remove them: "+consts.ServiceAnnotationDisableLoadBalancerFloatingIP+", "+
+						consts.ServiceAnnotationLoadBalancerMode+", "+consts.BuildAnnotationKeyForPort(8080, consts.PortAnnotationNoLBRule))
+					assert.NotContains(t, event, consts.ServiceAnnotationAllowedIPRanges)
+					assert.NotContains(t, event, consts.BuildAnnotationKeyForPort(80, consts.PortAnnotationNoLBRule))
+					assert.NotContains(t, event, "example.com")
+				}
+				assert.Empty(t, recorder.Events, "one rejection must not also emit an ignored-annotation warning")
 			default:
 				t.Fatalf("expected a %s warning event on the Service", tt.reason)
 			}

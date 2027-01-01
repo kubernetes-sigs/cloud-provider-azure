@@ -95,6 +95,7 @@ func startServiceController(ctx context.Context, controllerContext genericcontro
 	if runtimeProvider, ok := cloud.(serviceGatewayRuntimeProvider); ok {
 		runtime := runtimeProvider.ServiceGatewayRuntime()
 		if runtime != nil && runtime.Enabled() {
+			runtime.SetClusterName(completedConfig.ComponentConfig.KubeCloudShared.ClusterName)
 			if err := runtime.Start(ctx, completedConfig.SharedInformers); err != nil {
 				return nil, false, fmt.Errorf("failed to start ServiceGateway runtime: %w", err)
 			}

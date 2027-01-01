@@ -360,6 +360,11 @@ func (az *Cloud) InitializeCloudFromConfig(ctx context.Context, config *azurecon
 			return fmt.Errorf("InitializeCloudFromConfig: ServiceGatewayEnabled and MultipleStandardLoadBalancerConfigurations are mutually exclusive and cannot both be set")
 		}
 
+		if config.LoadBalancerName != "" || config.LoadBalancerResourceGroup != "" || config.PreConfiguredBackendPoolLoadBalancerTypes != "" {
+			return fmt.Errorf("InitializeCloudFromConfig: ServiceGateway creates one load balancer per Service; remove user-provided load balancer settings (loadBalancerName=%q, loadBalancerResourceGroup=%q, preConfiguredBackendPoolLoadBalancerTypes=%q)",
+				config.LoadBalancerName, config.LoadBalancerResourceGroup, config.PreConfiguredBackendPoolLoadBalancerTypes)
+		}
+
 		// EnableMigrateToIPBasedBackendPoolAPI has no meaning when ServiceGateway is enabled.
 		if config.EnableMigrateToIPBasedBackendPoolAPI {
 			return fmt.Errorf("InitializeCloudFromConfig: EnableMigrateToIPBasedBackendPoolAPI cannot be used when ServiceGatewayEnabled is true — ContainerLB already uses PodIP-based backend pools")

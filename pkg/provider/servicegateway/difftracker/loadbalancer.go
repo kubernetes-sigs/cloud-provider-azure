@@ -111,7 +111,7 @@ func (lb *LoadBalancer) EnsureLoadBalancer(ctx context.Context, _ string, servic
 	metricContext := newLoadBalancerMetricContext(tracker, "ensure_loadbalancer", serviceName)
 	defer func() { metricContext.ObserveOperationWithResult(err == nil) }()
 
-	if err = tracker.ReconcileInboundService(service); err != nil {
+	if err = tracker.reconcileInboundService(ctx, service); err != nil {
 		recordWarningEvent(tracker, service, err)
 		return nil, err
 	}
