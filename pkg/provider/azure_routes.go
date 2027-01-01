@@ -187,7 +187,7 @@ func (d *delayedRouteUpdater) updateRoutes(ctx context.Context) {
 		for i := len(routes) - 1; i >= 0; i-- {
 			existingRoute := routes[i]
 			// remove all routes that target the node when the operation is delete
-			if strings.HasPrefix(ptr.Deref(existingRoute.Name, ""), ptr.Deref(rt.route.Name, "")) {
+			if isRouteOrSuffixedRoute(ptr.Deref(existingRoute.Name, ""), ptr.Deref(rt.route.Name, "")) {
 				if rt.operation == routeOperationDelete {
 					routes = append(routes[:i], routes[i+1:]...)
 					dirty = true
@@ -548,6 +548,13 @@ func MapRouteNameToNodeName(ipv6DualStackEnabled bool, routeName string) types.N
 	nodeName := parts[0]
 	return types.NodeName(nodeName)
 
+}
+
+// isRouteOrSuffixedRoute reports whether existingName is routeName itself or routeName
+// followed by the separator and a CIDR suffix. A plain prefix match isn't enough, because
+// it would also match the routes of other nodes: "node-1" is a prefix of "node-10".
+func isRouteOrSuffixedRoute(existingName, routeName string) bool {
+	return existingName == routeName || strings.HasPrefix(existingName, routeName+consts.RouteNameSeparator)
 }
 
 // given a list of ips, return the first one
